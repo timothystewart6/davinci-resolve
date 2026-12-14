@@ -8,6 +8,7 @@ module = Path(__file__).resolve().parents[1] / "macos" / "verify-track.py"
 spec = importlib.util.spec_from_file_location("verify_track", module)
 verify_track = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verify_track)
+LANDMARKS = b"22 serialization::archive 20 0 1 136 0" + b" 15000" * 136
 
 
 def varint(value):
@@ -25,13 +26,14 @@ def field(tag, value):
     return varint(tag * 8 + 2) + varint(len(value)) + value
 
 
-def plugin_node(plugin, index, frames):
+def plugin_node(plugin, index, frames, reference=None):
     properties = field(2, plugin) + field(5, field(1, b"resolvefxVersion") + field(2, field(5, b"3.0")))
-    if frames:
+    if frames or reference is not None:
         param = field(1, b"detectionsSerialized")
-        coordinates = b"22 serialization::archive 20 0 1 136 0" + b" 15000" * 136
+        if reference is not None:
+            param += field(2, field(5, reference))
         for frame in frames:
-            record = field(2, field(1, field(5, coordinates)))
+            record = field(2, field(1, field(5, LANDMARKS)))
             if frame:
                 record = field(1, frame << 1) + record
             param += field(3, record)
@@ -41,9 +43,9 @@ def plugin_node(plugin, index, frames):
 
 
 class TrackTests(unittest.TestCase):
-    def inspect(self, frames, *, build=verify_track.BUILD, node=1, extra_target=False):
+    def inspect(self, frames, *, reference=None, build=verify_track.BUILD, node=1, extra_target=False):
         gaussian = plugin_node(b"com.blackmagicdesign.resolvefx.gaussianblur", 2, [])
-        target = plugin_node(verify_track.PLUGIN, 1, frames)
+        target = plugin_node(verify_track.PLUGIN, 1, frames, reference)
         if extra_target:
             target += plugin_node(verify_track.PLUGIN, 3, [])
         content = b"\x81" + zstd.compress(field(1, target + gaussian))
@@ -56,6 +58,12 @@ class TrackTests(unittest.TestCase):
         self.assertEqual(self.inspect([3, 4, 5]), [3, 4, 5])
         self.assertEqual(self.inspect([]), [])
         self.assertEqual(self.inspect([0, 1]), [0, 1])
+
+    def test_detect_only_reference_does_not_count_as_a_tracked_frame(self):
+        self.assertEqual(self.inspect([], reference=LANDMARKS), [])
+        self.assertEqual(self.inspect([42], reference=LANDMARKS), [42])
+        with self.assertRaisesRegex(ValueError, "Unexpected landmark record"):
+            self.inspect([], reference=b"unknown payload")
 
     def test_unknown_layouts_fail_closed(self):
         with self.assertRaisesRegex(ValueError, "Unsupported DRX build"):

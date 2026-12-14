@@ -55,6 +55,16 @@ def values(blob, *path):
     return entries
 
 
+def verify_landmarks(payload):
+    require(len(payload) == 1 and isinstance(payload[0], bytes), "Missing frame detection")
+    tokens = payload[0].split()
+    require(
+        tokens[:7] == [b"22", b"serialization::archive", b"20", b"0", b"1", b"136", b"0"]
+        and len(tokens) == 143 and all(token.isdigit() for token in tokens[7:]),
+        "Unexpected landmark record",
+    )
+
+
 def read_track(path, node_index):
     """Return source frames with a single serialized detection on the requested node."""
     with path.open("rb") as handle:
@@ -89,22 +99,24 @@ def read_track(path, node_index):
     if not detections:
         return []
     require(len(detections) == 1, "Ambiguous persisted detection data")
+    records = fields(detections[0])
+    if 3 not in records:
+        # Detect can save a reference face as a base value without tracking any frames.
+        require(set(records) == {1, 2} and len(records[2]) == 1 and isinstance(records[2][0], bytes),
+                "Detection parameter has no verified frame records")
+        seed = fields(records[2][0])
+        require(set(seed) == {5}, "Unexpected detection reference layout")
+        verify_landmarks(seed[5])
+        return []
+
     frames = []
-    for entry in values(detections[0], 3):
+    for entry in records[3]:
         timestamps = fields(entry)[1] or [0]
         require(len(timestamps) == 1 and isinstance(timestamps[0], int), "Invalid detection timestamp")
         encoded_frame = timestamps[0]
         frame = (encoded_frame >> 1) ^ -(encoded_frame & 1)
-        payload = values(entry, 2, 1, 5)
-        require(len(payload) == 1 and isinstance(payload[0], bytes), "Missing frame detection")
-        tokens = payload[0].split()
-        require(
-            tokens[:7] == [b"22", b"serialization::archive", b"20", b"0", b"1", b"136", b"0"]
-            and len(tokens) == 143 and all(token.isdigit() for token in tokens[7:]),
-            "Unexpected landmark record",
-        )
+        verify_landmarks(values(entry, 2, 1, 5))
         frames.append(frame)
-    require(bool(frames), "Detection parameter has no verified frame records")
     require(len(set(frames)) == len(frames), "Duplicate detection frames")
     return sorted(frames)
 

@@ -133,3 +133,9 @@ A fresh signed build with no calibration file processed three initially untracke
 | Beauty Pass | 9–44 | 36 | 36 |
 
 Both sets of counts came from fresh Color DRX exports. Regression tests also reject a single arrow and two arrows pointing in the same direction.
+
+### Detect-only grades
+
+A Resolve Studio 21.2.1.7 export can store a valid reference face in `detectionsSerialized` with zero frame records. The batch treats that specific layout as untracked. A still with one timestamped landmark record remains partial and stops for review. Unsupported reference layouts still fail verification.
+
+This was checked against two real Color exports and synthetic regression fixtures. The first export had a reference face only and the second had a reference face plus one tracked frame. The verifier classified them as untracked and partial respectively. The production timeline was left unchanged.
