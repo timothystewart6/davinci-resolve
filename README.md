@@ -4,7 +4,7 @@ Small utilities that reduce repetitive editing and grading work in DaVinci Resol
 
 | Utility | What it does |
 | --- | --- |
-| [Batch Face Refinement](face-refinement/README.md) | Batch track existing AI Face Refinement nodes, skip verified clips, and review or accept gaps when a face leaves the frame. Includes a manual Color worklist. |
+| [Batch Face Refinement](face-refinement/README.md#get-the-source) | Batch track existing AI Face Refinement nodes, skip verified clips, and review or accept gaps when a face leaves the frame. Includes a manual Color worklist you can install from source without signing. |
 
 [Preview Batch Face Refinement](face-refinement/docs/batch.jpg)
 

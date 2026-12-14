@@ -2,11 +2,32 @@
 
 Batch track clips that already use **AI Face Refinement** in Color. The native app skips verified tracks, pauses on missing coverage, and lets you review or accept a gap. The manual worklist takes you to each eligible clip and shows its matching layer, node number, and custom label.
 
-Tested with **DaVinci Resolve Studio 21.2.1.7** in English on Apple Silicon with macOS 27.2.1. The manual worklist runs inside Resolve and uses its bundled Lua and UI Manager. It needs no extra macOS permissions or third-party dependencies.
+Tested with **DaVinci Resolve Studio 21.2.1.7** in English on Apple Silicon with macOS 27.2.1.
 
-![Batch Face Refinement stopped safely on the Cutaways track with one clip still ready](docs/batch.jpg)
+## Get the source
 
-## Install the native macOS app
+Download and extract the [ZIP from the main branch](https://github.com/timothystewart6/davinci-resolve/archive/refs/heads/main.zip), or clone the repository. Run the install commands from the extracted or cloned folder that contains `face-refinement/`.
+
+```sh
+git clone https://github.com/timothystewart6/davinci-resolve.git
+cd davinci-resolve
+```
+
+## Install and update the manual worklist
+
+The manual Color worklist uses Resolve's bundled Lua and UI Manager. You can install it directly on macOS without a build, a signing identity, or extra macOS permissions.
+
+```sh
+bash face-refinement/install.sh
+```
+
+Open **Workspace → Scripts → Face Refinement Worklist** in Resolve. Relaunch Resolve if the entry hasn't appeared.
+
+To update, first run `bash face-refinement/install.sh uninstall` from the source version you originally installed. Then get the latest source and run the install command again. The installer preserves locally edited copies for review. Use the same uninstall command to remove the worklist.
+
+![The manual Face Refinement Worklist after scanning three clips on V1](docs/worklist.jpg)
+
+## Build the native macOS app locally
 
 Build from source on an Apple Silicon Mac. You’ll need the Xcode command-line tools, a persistent code signing identity in Keychain, and Tesseract and FFmpeg on the app's tool path. For a standard Homebrew installation, run `brew install tesseract ffmpeg`. The app uses the Python included with Resolve Studio.
 
@@ -24,6 +45,8 @@ In **Advanced options**, request Accessibility and Screen Recording. Allow the a
 To update, build to a new path with the same signing identity, quit Batch Face Refinement, then replace the installed app at its existing path. To uninstall, quit the app and move its bundle to the Trash. If you also installed the manual worklist, remove it separately using the instructions below. [Signing and permission details](docs/integration.md#macos-permissions-and-signing)
 
 ## Batch tracking
+
+![Batch Face Refinement stopped safely on the Cutaways track with one clip still ready](docs/batch.jpg)
 
 The native app scans the selected track automatically. Choose a track, review the clips, and click **Start Batch Tracking**. The batch checks the stored track on each clip before clicking Detect. Complete tracks show as **Previously tracked**. Partial tracks pause the batch for repair and keep their existing tracking data.
 
@@ -48,14 +71,6 @@ If Resolve loses the face and leaves missing frames, the app pauses on **Needs r
 An accepted range is stored as a yellow **Face Refinement · Intentionally untracked** marker on the Resolve timeline. Save the Resolve project to keep it. The batch checks the marker and current tracking coverage before showing **Tracked with accepted gaps**. Delete that marker in Resolve to review the range again. If a marker already starts on the same frame, move it before accepting the range.
 
 The repair controls move the playhead and read tracking data. Face selection and corrections happen in Resolve. Resolve's own tracking controls can update landmarks on frames that were already tracked, so review the overlay on both sides of a gap after backtracking. Coverage verification checks for saved landmarks at each frame.
-
-## Install and update the manual worklist
-
-![The manual Face Refinement Worklist after scanning three clips on V1](docs/worklist.jpg)
-
-From your local copy of this repository, run `bash face-refinement/install.sh`. Open **Workspace → Scripts → Face Refinement Worklist**. Relaunch Resolve if the entry hasn't appeared.
-
-To update, run `bash face-refinement/install.sh uninstall` from the version you originally installed, then run `bash face-refinement/install.sh` from the new version. The installer preserves modified copies so you can review them before replacing them. Use the same uninstall command to remove the worklist.
 
 ## Track review
 
