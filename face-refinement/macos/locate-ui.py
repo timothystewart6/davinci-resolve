@@ -84,6 +84,34 @@ def pixels(path, crop):
                "-pix_fmt", "rgb24", "-frames:v", "1", "-f", "rawvideo", "pipe:1")
 
 
+def matching_face_edge(image, width, height, edge):
+    """Find the other edge of a square green box with one freshly drawn edge."""
+    y, left, right = edge
+    span = right - left
+    minimum, maximum = round(span * 0.72), round(span * 1.28)
+    margin = max(4, round(span * 0.045))
+
+    def green(x, row):
+        offset = 3 * (row * width + x)
+        red, green, blue = image[offset:offset + 3]
+        return green > 110 and green - max(red, blue) > 55
+
+    matches = []
+    for low, high in ((y - maximum, y - minimum), (y + minimum, y + maximum)):
+        rows = [row for row in range(max(0, low), min(height - 1, high) + 1)
+                if sum(green(x, row) for x in range(left, right)) >= 0.82 * span]
+        if not rows or rows[-1] - rows[0] > 2 * margin:
+            continue
+        opposite = rows[len(rows) // 2]
+        top, bottom = sorted((y, opposite))
+        sides = (range(max(0, left - margin), min(width, left + margin + 1)),
+                 range(max(0, right - margin), min(width, right + margin + 1)))
+        if all(sum(any(green(x, row) for x in side) for row in range(top, bottom + 1))
+               >= 0.7 * (bottom - top + 1) for side in sides):
+            matches.append((opposite, left, right))
+    return matches
+
+
 def detected_face(before, after, viewer_right):
     """Check for a single new saturated green box and no new red detection box."""
     width, height = dimensions(before)
@@ -135,6 +163,10 @@ def detected_face(before, after, viewer_right):
     green = clusters(bars[1])
     red = clusters(bars[0])
     require(not red, "Red detection edges appeared. Face selection is ambiguous.")
+    if len(green) == 1:
+        opposite_edges = matching_face_edge(new, width, height, green[0])
+        if len(opposite_edges) == 1:
+            green.extend(opposite_edges)
     require(len(green) == 2, f"Expected two edges for one face box; found {len(green)}")
     top, bottom = sorted(green)
     require(bottom[0] - top[0] >= 24 and abs(top[1] - bottom[1]) <= 12

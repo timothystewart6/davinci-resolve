@@ -177,6 +177,10 @@ class RecoveryNeeded(Exception):
     pass
 
 
+class FaceUnconfirmed(RuntimeError):
+    pass
+
+
 def report(scratch, clip, state, detail, gaps=None):
     status = scratch / "status.json"
     pending = status.with_suffix(".next")
@@ -293,6 +297,62 @@ def backtrack(snapshot, clip, scratch, gap):
     ask("log", message="Backward tracking verified. Review the result before resuming.")
 
 
+def find_reference_face(snapshot, clip, scratch, timecode):
+    track = snapshot["track"]
+    first_source, last_source = clip["sourceFirst"], clip["sourceLast"]
+    length = last_source - first_source + 1
+    candidates = [None]
+    if length >= 8:
+        candidates += [first_source + length // 4, last_source - length // 4]
+
+    for source_frame in candidates:
+        checkpoint()
+        if source_frame is not None:
+            try:
+                timecode = recovery(snapshot, clip, scratch, "seek", source_frame)["timecode"]
+            except RuntimeError as error:
+                if not str(error).startswith("Higher video tracks cover the entire clip."):
+                    raise
+                continue
+            ask("log", message=f"Checking an alternate reference at source frame {source_frame}")
+
+        before = shot()
+        mode = locate(before, "clip-mode")
+        try:
+            detect = locate(before, "detect")
+        except RuntimeError:
+            if not clip["label"].strip():
+                raise RuntimeError(f"Select Color node {clip['node']:02d} or give it a distinct visible label") from None
+            target = locate(before, "node-thumbnail", "--label", clip["label"])
+            bridge("guard", track, snapshot, clip, timecode=timecode)
+            ask("click", x=target["x"], y=target["y"])
+            before = shot()
+            mode = locate(before, "clip-mode")
+            detect = locate(before, "detect")
+
+        def selected_face():
+            after = shot()
+            locate(after, "face", "--before", before, "--viewer-right", str(mode["viewer_right"]))
+            return after
+
+        bridge("guard", track, snapshot, clip, timecode=timecode)
+        ask("click", **detect)
+        try:
+            timeout = 20 if source_frame is None else 8
+            confirmed = until(time.monotonic() + timeout, selected_face)
+        except RuntimeError as error:
+            if not str(error).startswith((
+                "Resolve image state unverified. Expected two edges for one face box;",
+                "Resolve image state unverified. Red detection edges appeared.",
+                "Resolve image state unverified. Detection edges do not form one face box",
+            )):
+                raise
+            problem = str(error)
+        else:
+            return timecode, confirmed
+    raise FaceUnconfirmed(problem)
+
+
 def main(snapshot, scratch):
     track = snapshot["track"]
     for clip in snapshot["clips"]:
@@ -320,30 +380,9 @@ def main(snapshot, scratch):
                     continue
                 pause_for_repair(scratch, clip, "Existing track has gaps", gaps)
 
-            checkpoint()
-            first = shot()
-            mode = locate(first, "clip-mode")
             try:
-                detect = locate(first, "detect")
-            except RuntimeError:
-                if not clip["label"].strip():
-                    raise RuntimeError(f"Select Color node {clip['node']:02d} or give it a distinct visible label") from None
-                target = locate(first, "node-thumbnail", "--label", clip["label"])
-                guard()
-                ask("click", x=target["x"], y=target["y"])
-                first = shot()
-                locate(first, "clip-mode")
-                detect = locate(first, "detect")
-            def selected_face():
-                after = shot()
-                locate(after, "face", "--before", first, "--viewer-right", str(mode["viewer_right"]))
-                return after
-
-            guard()
-            ask("click", **detect)
-            try:
-                confirmed = until(time.monotonic() + 20, selected_face)
-            except RuntimeError as error:
+                tc, confirmed = find_reference_face(snapshot, clip, scratch, tc)
+            except FaceUnconfirmed as error:
                 pause_for_repair(scratch, clip, f"Could not confirm one face. {error}", gaps)
             checkpoint()
             track_button = locate(confirmed, "track-both")

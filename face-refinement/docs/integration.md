@@ -139,3 +139,9 @@ Both sets of counts came from fresh Color DRX exports. Regression tests also rej
 A Resolve Studio 21.2.1.7 export can store a valid reference face in `detectionsSerialized` with zero frame records. The batch treats that specific layout as untracked. A still with one timestamped landmark record remains partial and stops for review. Unsupported reference layouts still fail verification.
 
 This was checked against two real Color exports and synthetic regression fixtures. The first export had a reference face only and the second had a reference face plus one tracked frame. The verifier classified them as untracked and partial respectively. The production timeline was left unchanged.
+
+### Alternate references on untracked clips
+
+If Detect can't confirm a single face at the chosen reference frame, the batch can try two other frames within the same clip. Each seek still checks the selected clip and upper-track coverage. A single changed green edge can confirm a face box only when both sides and its matching horizontal edge are visible. A new red detection edge still requires review.
+
+A locally bounded Resolve Studio 21.2.1.7 run tested three initially untracked clips. The first tracked all 120 frames. The second paused on the original face-box check and tracked all 115 frames after the alternate-reference and rectangle changes. The third produced an ambiguous detection and kept all 19 frames untracked. Fresh DRX exports confirmed those counts.

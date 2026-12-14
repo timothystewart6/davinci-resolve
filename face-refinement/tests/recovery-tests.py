@@ -75,7 +75,7 @@ class RecoveryTests(unittest.TestCase):
         ask.assert_called_once_with("log", message="Batch complete")
 
     def test_incomplete_tracking_pauses_before_opening_next_clip(self):
-        current = {"id": "1", "state": "ready"}
+        current = {"id": "1", "state": "ready", "sourceFirst": 7, "sourceLast": 12}
         following = {"id": "2", "state": "ready"}
         missing = [{"first": 7, "last": 8}]
         click = {"x": 10, "y": 20}
@@ -100,6 +100,37 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in ask.call_args_list], ["click", "click"])
         self.assertEqual(report.call_args.args[2], "needsRepair")
         self.assertEqual(report.call_args.args[4], missing)
+
+    def test_reference_face_retries_inside_the_same_clip(self):
+        clip = self.clip | {"label": "Face"}
+        ask = Mock()
+        bridge = Mock()
+        seek = Mock(return_value={"timecode": "01:00:02:00"})
+        observations = iter((
+            RuntimeError("Resolve image state unverified. Expected two edges for one face box; found 0"),
+            {"top": 10, "bottom": 30, "left": 40, "right": 60},
+        ))
+
+        def locate(image, action, *options):
+            if action == "face":
+                result = next(observations)
+                if isinstance(result, RuntimeError):
+                    raise result
+                return result
+            return {"viewer_right": 100, "x": 10, "y": 20}
+
+        find = batch["find_reference_face"]
+        with patch.dict(find.__globals__, {
+            "ask": ask, "bridge": bridge, "checkpoint": Mock(), "recovery": seek,
+            "shot": Mock(return_value="capture.jpg"), "locate": locate,
+            "until": lambda deadline, check: check(),
+        }):
+            self.assertEqual(find(self.snapshot, clip, Path("."), "01:00:01:00"),
+                             ("01:00:02:00", "capture.jpg"))
+        seek.assert_called_once_with(self.snapshot, clip, Path("."), "seek", 29)
+        self.assertEqual([call.kwargs["timecode"] for call in bridge.call_args_list],
+                         ["01:00:01:00", "01:00:02:00"])
+        self.assertEqual([call.args[0] for call in ask.call_args_list], ["click", "log", "click"])
 
     def test_backward_recovery_verifies_new_coverage_and_leaves_remaining_gap_for_review(self):
         gap = {"first": 64, "last": 117}
@@ -189,6 +220,20 @@ class RecoveryTests(unittest.TestCase):
         with patch.dict(check.__globals__, {"glyph_points": Mock(return_value=upper | arrow(18, True))}):
             with self.assertRaisesRegex(ValueError, "wrong directions"):
                 check(Path("panel.jpg"), 13, 13, 1)
+
+    def test_face_box_with_one_changed_edge_requires_both_vertical_sides(self):
+        width = height = 100
+        left, right, top, bottom = 25, 70, 20, 65
+        probe = image_probe["matching_face_edge"]
+        frame = bytearray(width * height * 3)
+        for x in range(left, right + 1):
+            for y in (top, bottom):
+                frame[3 * (y * width + x) + 1] = 220
+        self.assertEqual(probe(frame, width, height, (top, left, right)), [])
+        for y in range(top, bottom + 1):
+            for x in (left, right):
+                frame[3 * (y * width + x) + 1] = 220
+        self.assertEqual(probe(frame, width, height, (top, left, right)), [(bottom, left, right)])
 
 
 if __name__ == "__main__":
