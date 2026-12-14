@@ -167,7 +167,23 @@ private func runLab(validate: () throws -> Void, show: (String) -> Void) async t
     guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: resolveID).first else {
         throw LabError("Open Resolve with the three-clip disposable timeline")
     }
-    guard app.activate() else { throw LabError("Could not bring Resolve to the foreground") }
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
+        NSApp.yieldActivation(to: app)
+        _ = app.activate(from: .current, options: [])
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier,
+           let url = app.bundleURL {
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = true
+            configuration.createsNewApplicationInstance = false
+            _ = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+        }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
+            try validate()
+            guard ContinuousClock.now < deadline else { throw LabError("Could not bring Resolve to the foreground") }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+    }
     let scratch = FileManager.default.temporaryDirectory
         .appendingPathComponent("face-refinement-lab-" + UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false,
@@ -180,6 +196,9 @@ private func runLab(validate: () throws -> Void, show: (String) -> Void) async t
     process.arguments = [root + "/macos/run-lab.py", scratch.path]
     var env = ProcessInfo.processInfo.environment
     env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    if let glyph = Bundle.main.url(forResource: "TrackGlyph", withExtension: "json") {
+        env["FACE_REFINEMENT_LAB_GLYPH"] = glyph.path
+    }
     process.environment = env
     process.standardInput = input
     process.standardOutput = output

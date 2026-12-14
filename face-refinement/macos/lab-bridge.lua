@@ -4,19 +4,38 @@ local worklist = assert(loadfile(root .. '/Face Refinement Worklist.lua'))('work
 local r = assert(bmd.scriptapp('Resolve'))
 assert(r:GetVersionString() == '21.2.1.7', 'Unqualified Resolve build')
 local pm = r:GetProjectManager()
-local p = assert(pm:GetCurrentProject(), 'Open the disposable project')
-assert(p:GetName():match('^Face Refinement API Lab %d+%-%d+$'), 'Disposable project required')
 local action = assert(os.getenv('FACE_REFINEMENT_ACTION'))
-if action == 'reopen' then
-    local name = p:GetName()
-    assert(p:GetCurrentTimeline():GetName() == 'Unattended Batch Lab')
-    assert(pm:SaveProject() and pm:CloseProject(p), 'Cannot save and close test project')
-    p = assert(pm:LoadProject(name), 'Cannot reopen test project')
-    print('LAB reopened')
+local function disposable(name)
+    return name and name:match('^Face Refinement API Lab %d+%-%d+$')
+end
+local p = pm:GetCurrentProject()
+if action == 'load' then
+    local name = os.getenv('FACE_REFINEMENT_PROJECT')
+    assert(disposable(name), 'Expected the saved disposable project name')
+    local current = p and p:GetName()
+    if current ~= name then
+        assert(not current or current == 'Untitled Project', 'Refusing to switch away from another project')
+        p = assert(pm:LoadProject(name), 'Cannot reopen test project')
+    end
+    assert(p:GetCurrentTimeline() and p:GetCurrentTimeline():GetName() == 'Unattended Batch Lab',
+        'Reopened test timeline is not ready')
+    print('LAB ok')
     return
 end
+assert(p and disposable(p:GetName()), 'Disposable project required')
 local tl = assert(p:GetCurrentTimeline())
 assert(tl:GetName() == 'Unattended Batch Lab', 'Disposable batch timeline required')
+if action == 'save' then
+    assert(pm:SaveProject(), 'Cannot save test project')
+    print('LAB ' .. p:GetName())
+    return
+end
+if action == 'close' then
+    assert(p:GetName() == os.getenv('FACE_REFINEMENT_PROJECT'), 'Current project differs from the saved test project')
+    assert(pm:CloseProject(p), 'Cannot close test project')
+    print('LAB ok')
+    return
+end
 local rows = worklist.inventory(tl, 1, assert(tonumber(p:GetSetting('nodeStackLayers'))))
 assert(#rows == 3, 'Expected exactly three lab clips')
 local number = assert(tonumber(os.getenv('FACE_REFINEMENT_CLIP')))

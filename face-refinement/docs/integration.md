@@ -30,9 +30,19 @@ python3 macos/verify-track.py reopened.drx --node 1 --source-range 3 43
 
 The verifier reads the file without changing the project. The gallery exports used to obtain the files were made only in the disposable project. Unknown Resolve builds and unknown serialized formats fail closed.
 
-### macOS permissions
+### macOS permissions and signing
 
-Build a development probe with `bash macos/build-probe.sh /absolute/path/Face\ Refinement\ Probe.app` from this directory. Open the app, request Accessibility and Screen Recording, and authorize only the probe in macOS System Settings. Accessibility inspection uses `AXUIElement` to look for actionable controls. Window capture uses ScreenCaptureKit for Resolve's window only. **Inspect Resolve** is read-only and reported 2,000 Accessibility elements, zero actionable Detect or Track buttons, and a 3840 × 2160 Resolve window capture after granting both permissions. **Run disposable batch** is a separate development action. It requires the three-clip fixture, Tesseract and FFmpeg on the helper's PATH, and the bundled Resolve Python. It issues controlled mouse events in Resolve and keeps its exported stills and captures in private temporary storage for the duration of the run. The ad hoc signed build has a different code signature after recompilation, so macOS can require renewed grants. The manual worklist is independent of the probe.
+Build the probe using a persistent Code Signing identity in Keychain. Use the same certificate and bundle identifier for rebuilds. The build script rejects ad hoc signing. The local qualification used a dedicated self-signed Code Signing certificate in the login keychain. Its private key stayed in Keychain after import. This is a development configuration. For distribution, use the appropriate Apple-issued identity and notarization. [Apple's code signing requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)
+
+```sh
+FACE_REFINEMENT_SIGNING_IDENTITY='<Keychain identity name or fingerprint>' \
+  FACE_REFINEMENT_BUILD_NUMBER=1 \
+  bash macos/build-probe.sh '/absolute/path/Face Refinement Probe (Signed).app'
+```
+
+Open **Face Refinement Probe (Signed)** and grant it Accessibility and Screen Recording once. Build the next version to a new path, then quit the probe and replace the installed bundle. The signed bundle uses a separate identifier from the original ad hoc probe. Builds 1 and 2 had different code hashes and the same certificate-backed designated requirement. Build 2 retained both grants after replacing build 1 at the same path. Build 3 also ran with those grants.
+
+**Inspect Resolve** is read-only and reported 2,000 Accessibility elements, zero actionable Detect or Track buttons, and a 3840 × 2160 Resolve window capture. **Run disposable batch** uses the three-clip fixture, Tesseract, FFmpeg, and the bundled Resolve Python. It sends input only to the verified disposable Resolve window and keeps stills and captures in private scratch space while it runs. Use **View → Viewer Overlay → Open FX Overlay** in the test project, and leave **Show Overlay** enabled on each node. The qualification build used `FACE_REFINEMENT_LAB_GLYPH` to bundle a local 19 × 19 grayscale sample of the verified tracking glyph. Keep the calibration outside Git. The manual worklist runs without the probe.
 
 ### Three-clip qualification fixture
 
@@ -50,7 +60,10 @@ In one uninterrupted development-driver run, the disposable clips were processed
 
 Earlier attempts stopped before tracking when Resolve had the Qualifier viewer overlay active and when OCR and detection edge segmentation were uncertain. The final development run used **View → Viewer Overlay → Open FX Overlay** and the effect's **Show Overlay** setting. The detector also rejects a frame without a new box and the wrong Effects Settings panel.
 
-The standalone Swift runner is still unqualified. It uses a tooltip check before the Track click, whereas the development driver verified the glyph. macOS Privacy & Security displayed an enabled permission entry for the probe. The system access log showed that both grants still matched the original inspection build's ad hoc signing requirement and rejected the rebuilt runner. The initial signed inspection build successfully captured the Resolve window. Neither permission was bypassed. The native runner did not dispatch tracking. A stable development-signing identity or effective authorization for this exact runner binary would let the standalone test proceed.
+The original probe used ad hoc signing. macOS showed its grants as enabled while the access log recorded a code-requirement mismatch for the rebuilt binary. The certificate-backed identifier above fixed that. Early signed runs showed that Resolve can temporarily focus its tracking progress window and that a project load can lag behind Close Project. The worker now waits without sending input during progress and uses separate save, close, and load operations.
+
+On 2026-12-14, signed build 3 completed a fresh standalone three-clip run without the development desktop driver. The app verified the tracks after reopening the project and reported completion. Resolve was then quit through its application menu and relaunched as a new process. Opening the same disposable project and exporting fresh grades still yielded 29, 32, and 36 records for the ranges in the table. One export initially returned false while the relaunched viewer was settling. A new export after the same clip was ready passed. No tracking action was reissued. The lab probe remains separate from the installed manual worklist.
+
 
 ### Reference frame selection
 

@@ -8,6 +8,10 @@ import time
 
 HERE = Path(__file__).resolve().parent
 FUSCRIPT = Path("/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Libraries/Fusion/fuscript")
+BUSY_RESOLVE = {
+    "Resolve has no focused project window",
+    "Resolve left the disposable project or opened a dialog",
+}
 
 
 def ask(operation, **arguments):
@@ -22,14 +26,14 @@ def log(message):
     ask("log", message=message)
 
 
-def run(*command, env=None):
-    result = subprocess.run(command, capture_output=True, text=True, env=env, timeout=30)
+def run(*command):
+    result = subprocess.run(command, capture_output=True, text=True, timeout=30)
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "Helper exited with an error")
     return result.stdout
 
 
-def bridge(action, clip, scratch, prefix="", timecode=""):
+def bridge(action, clip, scratch, prefix="", timecode="", project=""):
     environment = os.environ | {
         "FACE_REFINEMENT_ROOT": str(HERE.parent),
         "FACE_REFINEMENT_CLIP": str(clip),
@@ -37,11 +41,16 @@ def bridge(action, clip, scratch, prefix="", timecode=""):
         "FACE_REFINEMENT_SCRATCH": str(scratch),
         "FACE_REFINEMENT_PREFIX": prefix,
         "FACE_REFINEMENT_TIMECODE": timecode,
+        "FACE_REFINEMENT_PROJECT": project,
     }
-    output = run(FUSCRIPT, "-l", "lua", HERE / "lab-bridge.lua", env=environment)
-    lines = [line for line in output.splitlines() if line.startswith("LAB ")]
-    if len(lines) != 1:
-        raise RuntimeError("Resolve did not return a verified lab response")
+    call = subprocess.run([FUSCRIPT, "-l", "lua", HERE / "lab-bridge.lua"],
+                          env=environment, capture_output=True, text=True, timeout=30)
+    lines = [line for line in call.stdout.splitlines() if line.startswith("LAB ")]
+    if call.returncode or len(lines) != 1:
+        message = next((line.split("lab-bridge.lua:", 1)[1].partition(": ")[2]
+                        for line in (call.stderr + "\n" + call.stdout).splitlines()
+                        if "lab-bridge.lua:" in line), "")
+        raise RuntimeError(f"Resolve {action} for clip {clip} failed. {message}".strip())
     return lines[0].split()[1:]
 
 
@@ -79,10 +88,17 @@ def shot():
     return ask("capture")["path"]
 
 
-def until(deadline, check):
+def until(deadline, check, *, allow_busy_resolve=False):
     last_failure = None
     while time.monotonic() < deadline:
-        ask("check")
+        try:
+            ask("check")
+        except RuntimeError as error:
+            if not allow_busy_resolve or str(error) not in BUSY_RESOLVE:
+                raise
+            last_failure = error
+            time.sleep(0.35)
+            continue
         try:
             return check()
         except RuntimeError as error:
@@ -93,6 +109,7 @@ def until(deadline, check):
 
 def main(scratch):
     sources = {}
+    glyph = os.environ.get("FACE_REFINEMENT_LAB_GLYPH")
     for clip in range(1, 4):
         ask("check")
         timecode, node, first, last = bridge("open", clip, scratch)
@@ -106,15 +123,17 @@ def main(scratch):
         ask("click", x=target["x"], y=target["y"])
         before = shot()
         detect = locate(before, "detect")
-        track = locate(before, "track-candidate")
+        track = (locate(before, "track-glyph", "--calibration", glyph) if glyph
+                 else locate(before, "track-candidate"))
         bridge("guard", clip, scratch, timecode=timecode)
         ask("click", **detect)
         until(time.monotonic() + 20, lambda: locate(
             shot(), "face", "--before", before, "--viewer-right", str(target["viewer_right"])
         ))
         bridge("guard", clip, scratch, timecode=timecode)
-        ask("hover", **track)
-        until(time.monotonic() + 10, lambda: locate(shot(), "tooltip"))
+        if not glyph:
+            ask("hover", **track)
+            until(time.monotonic() + 10, lambda: locate(shot(), "tooltip"))
         bridge("guard", clip, scratch, timecode=timecode)
         ask("click", **track)
         log(f"Clip {clip} of 3 · waiting for complete track coverage")
@@ -129,10 +148,23 @@ def main(scratch):
             stage = "observed" + chr(97 + observation // 26) + chr(97 + observation % 26)
             verify(export(scratch, stage, clip), node, (first, last))
 
-        until(time.monotonic() + 35, observed)
+        # Resolve can focus its tracking progress window. Wait with no input
+        # until the lab window is back, then verify the complete exported track.
+        until(time.monotonic() + 35, observed, allow_busy_resolve=True)
         log(f"Clip {clip} of 3 · verified all source frames")
 
-    bridge("reopen", 1, scratch)
+    ask("check")
+    project = " ".join(bridge("save", 1, scratch))
+    bridge("close", 1, scratch, project=project)
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            bridge("load", 1, scratch, project=project)
+            break
+        except RuntimeError as error:
+            if "Refusing to switch" in str(error) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
     for clip, (node, bounds) in sources.items():
         bridge("open", clip, scratch)
         verify(still_when_ready(scratch, "reopened", clip), node, bounds)

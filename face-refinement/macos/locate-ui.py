@@ -5,6 +5,8 @@ import csv
 from dataclasses import dataclass
 import io
 import json
+import math
+from pathlib import Path
 import re
 import subprocess
 
@@ -142,13 +144,55 @@ def detected_face(before, after, viewer_right):
     return {"top": top[0], "bottom": bottom[0], "left": top[1], "right": top[2]}
 
 
+def track_glyph(path, point, calibration):
+    """Use the local, build-specific glyph calibration on the disposable fixture."""
+    size = 19
+    radius = size // 2
+    samples = calibration["pixels"]
+    require(len(samples) == size * size and all(type(v) is int and 0 <= v <= 255 for v in samples),
+            "Invalid lab tracking-glyph calibration")
+    x, y = point
+    left, top, width, height = x - 81, y - 14, 163, 29
+    image_width, image_height = dimensions(path)
+    require(0 <= left and left + width <= image_width and 0 <= top and top + height <= image_height,
+            "Tracking controls are clipped")
+    search = run("ffmpeg", "-v", "error", "-i", str(path), "-vf",
+                 f"crop={width}:{height}:{left}:{top}:exact=1,format=gray",
+                 "-frames:v", "1", "-f", "rawvideo", "pipe:1")
+    require(len(search) == width * height, "Unexpected tracking-control image size")
+
+    def centered(values):
+        mean = sum(values) / len(values)
+        return [value - mean for value in values]
+
+    template = centered(samples)
+    energy = sum(value * value for value in template)
+    require(energy > 0, "Empty lab tracking glyph")
+    scores = []
+    for row in range(height - size + 1):
+        for col in range(width - size + 1):
+            candidate = centered([search[(row + j) * width + col + i]
+                                  for j in range(size) for i in range(size)])
+            norm = sum(value * value for value in candidate)
+            if norm:
+                score = sum(a * b for a, b in zip(template, candidate)) / math.sqrt(energy * norm)
+                scores.append((score, row, col))
+    require(bool(scores), "Tracking glyph could not be located")
+    best, row, col = max(scores)
+    next_best = max((s for s, r, c in scores if abs(r - row) > 6 or abs(c - col) > 6), default=-1)
+    require(best >= 0.88 and best - next_best >= 0.12 and abs(left + col + radius - x) <= 8,
+            "Lab tracking glyph is ambiguous or differs from calibration")
+    return {"x": left + col + radius, "y": top + row + radius}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image")
-    parser.add_argument("action", choices=("node", "detect", "face", "track-candidate", "tooltip"))
+    parser.add_argument("action", choices=("node", "detect", "face", "track-candidate", "track-glyph", "tooltip"))
     parser.add_argument("--label")
     parser.add_argument("--before")
     parser.add_argument("--viewer-right", type=int)
+    parser.add_argument("--calibration", type=Path)
     args = parser.parse_args()
     try:
         if args.action == "face":
@@ -178,10 +222,13 @@ def main():
                          "Detect Faces In Frame control")
             one(controls, lambda label: label.endswith("show overlay"), "Show Overlay control")
             x, y = detect.center
-            if args.action == "track-candidate":
+            if args.action in ("track-candidate", "track-glyph"):
                 x += int(header.height * 0.6)
                 y += int(header.height * 2.7)
-            result = {"x": x, "y": y}
+            if args.action == "track-glyph":
+                require(args.calibration is not None, "A local tracking-glyph calibration is required")
+            result = (track_glyph(args.image, (x, y), json.loads(args.calibration.read_text()))
+                      if args.action == "track-glyph" else {"x": x, "y": y})
         print(json.dumps(result))
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Resolve image state unverified. {error}\n")
