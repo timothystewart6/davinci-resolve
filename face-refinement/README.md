@@ -31,7 +31,7 @@ If Resolve loses the face and leaves missing frames, the app pauses on **Needs r
 3. Correct the face in Color as needed. Use Resolve's forward or reverse tracking controls to work into the gap from a frame with a usable face.
 4. Click **Verify Repair** to refresh the coverage. The batch can resume once every frame is covered. If the face stays out of view, choose **Skip Clip** and resume the remaining clips. Skipping keeps the partial track.
 
-The repair controls move the playhead and read tracking data. Face selection and corrections happen in Resolve. Coverage verification checks for saved landmarks at each frame. Review the overlay to judge whether those landmarks follow the intended face.
+The repair controls move the playhead and read tracking data. Face selection and corrections happen in Resolve. Resolve's own tracking controls can update landmarks on frames that were already tracked, so review the overlay on both sides of a gap after backtracking. Coverage verification checks for saved landmarks at each frame.
 
 ## Install and update the manual worklist
 
