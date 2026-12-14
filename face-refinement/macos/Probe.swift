@@ -95,6 +95,8 @@ struct LabError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
+private struct ResolveFocusLost: Error {}
+
 func verifyResolveWindow(project: String) throws {
     guard AXIsProcessTrusted(),
           let app = NSRunningApplication.runningApplications(withBundleIdentifier: resolveID).first else {
@@ -172,6 +174,9 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
 
     let ax = AXUIElementCreateApplication(app.processIdentifier)
     AXUIElementSetMessagingTimeout(ax, 0.5)
+    func resolveIsFrontmost() -> Bool {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+    }
     var screenFrame: CGRect?
     var capturedWindow: CGWindowID?
     var pixelSize: CGSize?
@@ -196,7 +201,22 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
                 update(id, state, message, gaps)
             } else if operation == "checkpoint" {
                 response["stop"] = await checkpoint(request["betweenClips"] as? Bool == true)
+            } else if operation == "wait-for-focus" {
+                if !resolveIsFrontmost() {
+                    show("Paused · Bring Resolve to the foreground to continue")
+                    while !resolveIsFrontmost() {
+                        guard !app.isTerminated else { throw LabError("Resolve closed while the batch was paused") }
+                        if await checkpoint(false) {
+                            response["stop"] = true
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(250))
+                    }
+                }
             } else {
+                if backtrackGap == nil, (operation == "capture" || operation == "click"), !resolveIsFrontmost() {
+                    throw ResolveFocusLost()
+                }
                 try verifyResolveWindow(root: ax, project: snapshot.project)
                 switch operation {
                 case "check":
@@ -254,14 +274,6 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
                     pixelSize = CGSize(width: image.width, height: image.height)
                     response["path"] = path.path
                 case "click":
-                    for _ in 0..<4 where NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
-                        try await Task.sleep(for: .milliseconds(100))
-                    }
-                    if NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
-                        let owner = NSWorkspace.shared.frontmostApplication?.localizedName ?? "no active app"
-                        throw LabError("Resolve lost focus before input (\(owner))")
-                    }
-                    try verifyResolveWindow(root: ax, project: snapshot.project)
                     guard let frame = screenFrame, let size = pixelSize, let windowID = capturedWindow,
                           let current = (CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]])?.first,
                           let bounds = current[kCGWindowBounds as String] as? [String: Any],
@@ -273,16 +285,16 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
                     let point = CGPoint(x: frame.minX + x * frame.width / size.width,
                                         y: frame.minY + y * frame.height / size.height)
                     var element: AXUIElement?
-                    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x),
-                                                            Float(point.y), &element) == .success,
+                    let hit = AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x),
+                                                               Float(point.y), &element)
+                    guard resolveIsFrontmost() else { throw ResolveFocusLost() }
+                    guard hit == .success,
                           let element else { throw LabError("Cannot confirm which app owns the input target") }
                     var pid: pid_t = 0
                     guard AXUIElementGetPid(element, &pid) == .success, pid == app.processIdentifier else {
                         throw LabError("Resolve's input target is obstructed by another window")
                     }
-                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
-                        throw LabError("Resolve lost focus while checking the input target")
-                    }
+                    guard resolveIsFrontmost() else { throw ResolveFocusLost() }
                     for type: CGEventType in [.leftMouseDown, .leftMouseUp] {
                         guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point,
                                                   mouseButton: .left) else { throw LabError("Cannot create input event") }
@@ -291,6 +303,12 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
                 default:
                     throw LabError("Unknown batch request")
                 }
+            }
+        } catch is ResolveFocusLost {
+            if backtrackGap == nil {
+                response["focusLost"] = true
+            } else {
+                response["error"] = "Resolve lost focus before the next tracking input"
             }
         } catch {
             response["error"] = error.localizedDescription

@@ -15,9 +15,15 @@ BUSY_RESOLVE = {
 }
 
 
+class ResolveFocusLost(Exception):
+    """The bridge lost foreground focus before it captured a frame or sent input."""
+
+
 def ask(operation, **arguments):
     print(json.dumps({"operation": operation, **arguments}), flush=True)
     result = json.loads(sys.stdin.readline())
+    if result.get("focusLost"):
+        raise ResolveFocusLost()
     if "error" in result:
         raise RuntimeError(result["error"])
     return result

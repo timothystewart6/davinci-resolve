@@ -56,6 +56,8 @@ The native app scans the selected track automatically. Choose a track, review th
 
 Before starting, enable **View → Viewer Overlay → Open FX Overlay**, open the Color clip graph and Effects Settings, and leave **Show Overlay** enabled on the effect. Use distinct, readable Color node labels when the effect's settings aren't already open. Keep Resolve in the foreground during tracking. Switch to the batch window to pause or stop at a safe point.
 
+If another app comes to the foreground between clips or before the next tracking input, the batch waits. Bring Resolve back to the foreground to continue. The app rechecks the interrupted clip and uses a fresh window capture before sending input.
+
 Native automation was tested with one Color layer on Resolve Studio 21.2.1.7. It skips unsupported speed settings, frame-rate mismatches, and ambiguous nodes or tracks. Review complex retimes manually. The app recognizes the forward-and-reverse control from the shapes in Resolve's Color panel. A fresh build needs no local calibration.
 
 ### Repair an interrupted track

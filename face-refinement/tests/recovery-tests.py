@@ -72,7 +72,8 @@ class RecoveryTests(unittest.TestCase):
             batch["main"](self.snapshot | {"clips": [current, following]}, Path("."))
         self.assertEqual([call.args[2] for call in report.call_args_list],
                          ["processing", "trackedWithGaps", "processing", "previouslyTracked"])
-        ask.assert_called_once_with("log", message="Batch complete")
+        self.assertEqual([call.args[0] for call in ask.call_args_list], ["wait-for-focus", "wait-for-focus", "log"])
+        ask.assert_called_with("log", message="Batch complete")
 
     def test_incomplete_tracking_pauses_before_opening_next_clip(self):
         current = {"id": "1", "state": "ready", "sourceFirst": 7, "sourceLast": 12}
@@ -97,7 +98,7 @@ class RecoveryTests(unittest.TestCase):
                 batch["main"]({"track": 1, "clips": [current, following]}, Path("."))
 
         self.assertEqual([call.args[3] for call in bridge.call_args_list], [current] * 3)
-        self.assertEqual([call.args[0] for call in ask.call_args_list], ["click", "click"])
+        self.assertEqual([call.args[0] for call in ask.call_args_list], ["wait-for-focus", "click", "click"])
         self.assertEqual(report.call_args.args[2], "needsRepair")
         self.assertEqual(report.call_args.args[4], missing)
 
@@ -131,6 +132,31 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual([call.kwargs["timecode"] for call in bridge.call_args_list],
                          ["01:00:01:00", "01:00:02:00"])
         self.assertEqual([call.args[0] for call in ask.call_args_list], ["click", "log", "click"])
+
+    def test_focus_loss_reopens_same_clip_and_refreshes_tracking_target(self):
+        prepare = batch["start_clip_tracking"]
+        bridge = Mock(return_value=[("open", ["01:00:00:00"])])
+        export = Mock(return_value=("empty", [{"first": 0, "last": 117}]))
+        ask = Mock(side_effect=[{}, batch["ResolveFocusLost"](), {}, {}])
+        locate = Mock(side_effect=[{"x": 1, "y": 2}, {"x": 3, "y": 4}])
+        with patch.dict(prepare.__globals__, {
+            "ask": ask, "bridge": bridge, "export_coverage": export, "locate": locate,
+            "find_reference_face": Mock(side_effect=[("01:00:00:17", "old.jpg"), ("01:00:01:03", "fresh.jpg")]),
+            "checkpoint": Mock(), "report": Mock(), "until": lambda deadline, check: check(),
+        }):
+            self.assertTrue(prepare(self.snapshot, self.clip, Path(".")))
+        self.assertEqual(export.call_count, 2)
+        self.assertEqual([call.args[0] for call in bridge.call_args_list], ["open", "guard", "open", "guard"])
+        self.assertEqual([call.args[0] for call in locate.call_args_list], ["old.jpg", "fresh.jpg"])
+        ask.assert_called_with("click", x=3, y=4)
+
+    def test_stop_during_focus_pause_does_not_open_a_clip(self):
+        prepare = batch["start_clip_tracking"]
+        bridge = Mock()
+        with patch.dict(prepare.__globals__, {"ask": Mock(return_value={"stop": True}), "bridge": bridge}):
+            with self.assertRaises(batch["Stopped"]):
+                prepare(self.snapshot, self.clip, Path("."))
+        bridge.assert_not_called()
 
     def test_backward_recovery_verifies_new_coverage_and_leaves_remaining_gap_for_review(self):
         gap = {"first": 64, "last": 117}

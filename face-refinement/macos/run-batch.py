@@ -14,6 +14,7 @@ from compression import zstd
 HERE = Path(__file__).resolve().parent
 shared = runpy.run_path(str(HERE / "run_lab.py"))
 FUSCRIPT, ask, locate, shot, until = (shared[name] for name in ("FUSCRIPT", "ask", "locate", "shot", "until"))
+ResolveFocusLost = shared["ResolveFocusLost"]
 read_track = runpy.run_path(str(HERE / "verify-track.py"))["read_track"]
 BRIDGE = HERE / "batch-bridge.lua"
 COUNTER = itertools.count(1)
@@ -353,31 +354,23 @@ def find_reference_face(snapshot, clip, scratch, timecode):
     raise FaceUnconfirmed(problem)
 
 
-def main(snapshot, scratch):
+def start_clip_tracking(snapshot, clip, scratch):
     track = snapshot["track"]
-    for clip in snapshot["clips"]:
-        if clip["state"] != "ready":
-            continue
-        checkpoint(between_clips=True)
+    while True:
+        if ask("wait-for-focus").get("stop") is True:
+            raise Stopped()
         report(scratch, clip, "processing", "Checking the existing track")
         try:
             tc = bridge("open", track, snapshot, clip)[0][1][0]
-
-            def guard():
-                bridge("guard", track, snapshot, clip, timecode=tc)
-
-            def export():
-                return export_coverage(scratch, snapshot, clip)
-
-            state, gaps = until(time.monotonic() + 12, export)
+            state, gaps = until(time.monotonic() + 12, lambda: export_coverage(scratch, snapshot, clip))
             if state == "verified":
                 report(scratch, clip, "previouslyTracked", "Verified existing track on every visible source frame")
-                continue
+                return False
             if state != "empty":
                 gaps, accepted = review_gaps(snapshot, clip, state, gaps)
                 if not gaps:
                     report(scratch, clip, "trackedWithGaps", accepted_detail(accepted))
-                    continue
+                    return False
                 pause_for_repair(scratch, clip, "Existing track has gaps", gaps)
 
             try:
@@ -386,8 +379,23 @@ def main(snapshot, scratch):
                 pause_for_repair(scratch, clip, f"Could not confirm one face. {error}", gaps)
             checkpoint()
             track_button = locate(confirmed, "track-both")
-            guard()
+            bridge("guard", track, snapshot, clip, timecode=tc)
             ask("click", **track_button)
+            return True
+        except ResolveFocusLost:
+            # Nothing was posted for the interrupted click. Reopen the clip and
+            # check for any saved tracking before trying again with a fresh image.
+            continue
+
+
+def main(snapshot, scratch):
+    for clip in snapshot["clips"]:
+        if clip["state"] != "ready":
+            continue
+        checkpoint(between_clips=True)
+        try:
+            if not start_clip_tracking(snapshot, clip, scratch):
+                continue
             report(scratch, clip, "processing", "Tracking · waiting for full frame coverage")
 
             latest_gaps = None
@@ -395,7 +403,7 @@ def main(snapshot, scratch):
             def observed():
                 nonlocal latest_gaps
                 latest_gaps = None
-                state, latest_gaps = export()
+                state, latest_gaps = export_coverage(scratch, snapshot, clip)
                 if state != "verified":
                     raise RuntimeError("Tracking has not covered every visible source frame")
 

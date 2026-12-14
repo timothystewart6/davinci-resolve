@@ -145,3 +145,9 @@ This was checked against two real Color exports and synthetic regression fixture
 If Detect can't confirm a single face at the chosen reference frame, the batch can try two other frames within the same clip. Each seek still checks the selected clip and upper-track coverage. A single changed green edge can confirm a face box only when both sides and its matching horizontal edge are visible. A new red detection edge still requires review.
 
 A locally bounded Resolve Studio 21.2.1.7 run tested three initially untracked clips. The first tracked all 120 frames. The second paused on the original face-box check and tracked all 115 frames after the alternate-reference and rectangle changes. The third produced an ambiguous detection and kept all 19 frames untracked. Fresh DRX exports confirmed those counts.
+
+### Foreground changes during a batch
+
+On Resolve Studio 21.2.1.7, a read-only test on two verified clips switched focus to Finder after checking the first clip. The batch showed its foreground pause, kept the second clip ready, and completed after Resolve returned to the foreground. Both clips were reported as previously tracked. No tracking input was sent.
+
+Tests simulate a foreground change after the batch has located the tracking button. The next attempt reopens the same clip, rechecks coverage, and locates the control on a fresh image. A stop request while waiting returns before opening another clip.
