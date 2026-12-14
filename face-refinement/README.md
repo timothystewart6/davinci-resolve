@@ -10,7 +10,7 @@ Tested with **DaVinci Resolve Studio 21.2.1.7** in English on Apple Silicon macO
 
 ![Batch Face Refinement stopped safely on the Cutaways track with one clip still ready](docs/batch.jpg)
 
-The native app scans the selected track automatically. Choose a track, review the clips, and click **Start Batch Tracking**. The batch checks the stored track on each clip before clicking Detect. Complete tracks show as **Previously tracked**. Partial tracking is skipped, and a grade that can't be verified pauses the batch before it can replace a track.
+The native app scans the selected track automatically. Choose a track, review the clips, and click **Start Batch Tracking**. The batch checks the stored track on each clip before clicking Detect. Complete tracks show as **Previously tracked**. Partial tracks pause the batch for repair and keep their existing tracking data.
 
 - **Pause After Clip** pauses at a clip boundary. **Stop After Clip** prevents further tracking and lets an active track finish verification. Start again to run the remaining ready clips.
 - **Retry Failed** checks eligible failures again. Start with the affected clip's Color settings if the report says it couldn't identify the node or controls.
@@ -21,6 +21,17 @@ Build the app with Xcode command-line tools and a persistent Keychain signing id
 Before starting, enable **View → Viewer Overlay → Open FX Overlay**, open the Color clip graph and Effects Settings, and leave **Show Overlay** enabled on the effect. Use distinct, readable Color node labels when the effect's settings aren't already open. Keep Resolve in the foreground during tracking. Switch to the batch window to pause or stop at a safe point.
 
 Native automation currently qualifies one Color layer on Resolve Studio 21.2.1.7. It skips unsupported speed settings, frame-rate mismatches, and ambiguous nodes or tracks. Resolve's clip speed and source range checks don't describe every possible remap. Review complex retimes manually. Visibility, effect identification, and grade verification must all pass before automatic tracking starts.
+
+### Repair an interrupted track
+
+If Resolve loses the face and leaves missing frames, the app pauses on **Needs repair** after the tracking verification window, which can take up to about three minutes. A face the app can't confirm also pauses the queue.
+
+1. Wait for Resolve to stop tracking. In Color, select the Face Refinement node listed in the repair panel.
+2. Pick a missing source range. **Go to Gap** jumps to its first frame. **Step Back** and **Step Forward** move one frame at a time from the current Color playhead. Use **Before Gap** or **After Gap** to reach the frame on either side, or move the playhead in Color to a later frame where the intended face is clearly visible.
+3. Correct the face in Color as needed. Use Resolve's forward or reverse tracking controls to work into the gap from a frame with a usable face.
+4. Click **Verify Repair** to refresh the coverage. The batch can resume once every frame is covered. If the face stays out of view, choose **Skip Clip** and resume the remaining clips. Skipping keeps the partial track.
+
+The repair controls move the playhead and read tracking data. Face selection and corrections happen in Resolve. Coverage verification checks for saved landmarks at each frame. Review the overlay to judge whether those landmarks follow the intended face.
 
 ## Install and update the manual worklist
 
@@ -44,6 +55,6 @@ To update, run `bash face-refinement/install.sh uninstall` from the version you 
 
 ## Development
 
-From `face-refinement/`, run `lua tests/worklist-tests.lua`, `lua tests/mock-tests.lua`, and `bash -n install.sh`.
+From `face-refinement/`, run `lua tests/worklist-tests.lua`, `lua tests/mock-tests.lua`, and `bash -n install.sh`. Run `python3 tests/verify-track-tests.py` and `python3 tests/recovery-tests.py` with Python 3.14 or later.
 
 The [integration notes](docs/integration.md) cover Resolve APIs, experimental macOS permissions, and how to reproduce persisted tracking verification. The native application is qualified for the Resolve build and Color settings described above.

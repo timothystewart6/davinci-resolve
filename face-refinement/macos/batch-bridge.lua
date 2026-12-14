@@ -91,6 +91,36 @@ if action == 'open' then
     return
 end
 assert(r:GetCurrentPage() == 'color', 'Resolve left Color')
+if action == 'seek' or action == 'step' then
+    local amount = tonumber(os.getenv('FACE_REFINEMENT_AMOUNT'))
+    assert(amount and amount % 1 == 0, 'Expected a whole source frame or step')
+    local target = row.first + amount - first
+    if action == 'step' then
+        assert(amount == -1 or amount == 1, 'Expected a one-frame step')
+        local active = timeline:GetCurrentVideoItem()
+        assert(active and active:GetUniqueId() == id, 'Jump to the repair clip before stepping')
+        local tc = timeline:GetCurrentTimecode()
+        local left, right = row.first, row.last - 1
+        local current
+        while left <= right do
+            local mid = math.floor((left + right) / 2)
+            local candidate = worklist.timecode(timeline, mid)
+            if candidate == tc then current = mid; break end
+            if candidate < tc then left = mid + 1 else right = mid - 1 end
+        end
+        target = assert(current, 'Playhead is outside the repair clip') + amount
+    end
+    assert(target >= row.first and target < row.last, 'Frame is outside the repair clip')
+    -- Reject single frames obstructed by an enabled higher track.
+    worklist.referenceFrame(timeline, track, target, target + 1)
+    local tc = worklist.timecode(timeline, target)
+    assert(timeline:SetCurrentTimecode(tc) and timeline:GetCurrentTimecode() == tc,
+        'Cannot verify the repair playhead timecode')
+    local active = timeline:GetCurrentVideoItem()
+    assert(active and active:GetUniqueId() == id, 'Resolve selected a different clip at this frame')
+    emit(action, first + target - row.first, tc)
+    return
+end
 local active = assert(timeline:GetCurrentVideoItem(), 'No active clip')
 assert(active:GetUniqueId() == id, 'Resolve switched to a different clip')
 if action == 'guard' then

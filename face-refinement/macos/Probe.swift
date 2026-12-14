@@ -94,9 +94,31 @@ struct LabError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
+func verifyResolveWindow(project: String) throws {
+    guard AXIsProcessTrusted(),
+          let app = NSRunningApplication.runningApplications(withBundleIdentifier: resolveID).first else {
+        throw LabError("Open Resolve and grant Accessibility before repairing a track")
+    }
+    let root = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(root, 0.5)
+    try verifyResolveWindow(root: root, project: project)
+}
+
+private func verifyResolveWindow(root: AXUIElement, project: String) throws {
+    guard let focused = attribute(root, kAXFocusedWindowAttribute),
+          CFGetTypeID(focused) == AXUIElementGetTypeID() else {
+        throw LabError("Resolve has no focused project window")
+    }
+    let window = unsafeBitCast(focused, to: AXUIElement.self)
+    guard attribute(window, kAXTitleAttribute) as? String == project,
+          attribute(window, kAXSubroleAttribute) as? String != kAXDialogSubrole else {
+        throw LabError("Resolve changed windows or opened a dialog")
+    }
+}
+
 @MainActor
 func runBatch(snapshot: BatchSnapshot, checkpoint: (Bool) async -> Bool,
-              show: (String) -> Void, update: (String, ClipState, String) -> Void) async throws {
+              show: (String) -> Void, update: (String, ClipState, String, [FrameGap]?) -> Void) async throws {
     guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else {
         throw LabError(permissionSummary())
     }
@@ -165,20 +187,15 @@ func runBatch(snapshot: BatchSnapshot, checkpoint: (Bool) async -> Bool,
             } else if operation == "clip", let id = request["id"] as? String,
                       let raw = request["state"] as? String, let state = ClipState(rawValue: raw),
                       let message = request["message"] as? String {
-                update(id, state, message)
+                let gaps = (request["gaps"] as? [[String: Int]])?.compactMap { range -> FrameGap? in
+                    guard let first = range["first"], let last = range["last"], first <= last else { return nil }
+                    return FrameGap(first: first, last: last)
+                }
+                update(id, state, message, gaps)
             } else if operation == "checkpoint" {
                 response["stop"] = await checkpoint(request["betweenClips"] as? Bool == true)
             } else {
-                    guard let focused = attribute(ax, kAXFocusedWindowAttribute),
-                      CFGetTypeID(focused) == AXUIElementGetTypeID() else {
-                    throw LabError("Resolve has no focused project window")
-                }
-                let windowElement = unsafeBitCast(focused, to: AXUIElement.self)
-                let title = attribute(windowElement, kAXTitleAttribute) as? String
-                guard title == snapshot.project,
-                      attribute(windowElement, kAXSubroleAttribute) as? String != kAXDialogSubrole else {
-                    throw LabError("Resolve changed windows or opened a dialog")
-                }
+                try verifyResolveWindow(root: ax, project: snapshot.project)
                 switch operation {
                 case "check":
                     break

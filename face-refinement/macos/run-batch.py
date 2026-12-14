@@ -59,14 +59,61 @@ def scan(track):
     return result
 
 
-def coverage(path, clip):
-    frames = read_track(path, clip["node"])
-    if not frames:
-        return "empty"
-    # A complete track can include more frames if the clip was trimmed afterward.
+def gaps_in_coverage(frames, clip):
+    """Return inclusive missing source ranges without expanding long clips into frame lists."""
     first, last = clip["sourceFirst"], clip["sourceLast"]
-    local = [frame for frame in frames if first <= frame <= last]
-    return "verified" if len(local) == last - first + 1 and local[0] == first and local[-1] == last else "partial"
+    gaps = []
+    cursor = first
+    for frame in frames:
+        if frame < cursor:
+            continue
+        if frame > last:
+            break
+        if frame > cursor:
+            gaps.append({"first": cursor, "last": frame - 1})
+        cursor = frame + 1
+    if cursor <= last:
+        gaps.append({"first": cursor, "last": last})
+    return gaps
+
+
+def inspect_coverage(path, clip):
+    frames = read_track(path, clip["node"])
+    gaps = gaps_in_coverage(frames, clip)
+    return ("empty" if not frames else "partial" if gaps else "verified"), gaps
+
+
+def coverage(path, clip):
+    return inspect_coverage(path, clip)[0]
+
+
+def export_coverage(scratch, snapshot, clip):
+    prefix = f"batch_{next(COUNTER)}"
+    try:
+        try:
+            bridge("export", snapshot["track"], snapshot, clip, scratch=scratch, prefix=prefix)
+        except RuntimeError as error:
+            if "temporary Gallery still" in str(error):
+                raise ValueError(str(error)) from error
+            raise
+        paths = list(scratch.glob(f"{prefix}_*.drx"))
+        if len(paths) != 1:
+            raise RuntimeError("Expected one exported Color grade")
+        return inspect_coverage(paths[0], clip)
+    finally:
+        for path in scratch.glob(f"{prefix}_*"):
+            path.unlink()
+
+
+def recovery(snapshot, clip, scratch, action, amount=None):
+    if action in ("seek", "step"):
+        kind, values = bridge(action, snapshot["track"], snapshot, clip, amount=amount)[0]
+        if kind != action:
+            raise RuntimeError("Resolve did not confirm the playhead position")
+        source_frame, timecode = values
+        return {"sourceFrame": int(source_frame), "timecode": timecode}
+    _, gaps = export_coverage(scratch, snapshot, clip)
+    return {"gaps": gaps}
 
 
 def checkpoint(*, between_clips=False):
@@ -78,12 +125,21 @@ class Stopped(Exception):
     pass
 
 
-def report(scratch, clip, state, detail):
+class RecoveryNeeded(Exception):
+    pass
+
+
+def report(scratch, clip, state, detail, gaps=None):
     status = scratch / "status.json"
     pending = status.with_suffix(".next")
     pending.write_text(json.dumps({"id": clip["id"], "state": state, "detail": detail}))
     pending.replace(status)
-    ask("clip", id=clip["id"], state=state, message=detail)
+    ask("clip", id=clip["id"], state=state, message=detail, gaps=gaps)
+
+
+def pause_for_repair(scratch, clip, detail, gaps):
+    report(scratch, clip, "needsRepair", detail, gaps)
+    raise RecoveryNeeded(detail)
 
 
 def main(snapshot, scratch):
@@ -101,29 +157,14 @@ def main(snapshot, scratch):
                 bridge("guard", track, snapshot, clip, timecode=tc)
 
             def export():
-                prefix = f"batch_{next(COUNTER)}"
-                try:
-                    bridge("export", track, snapshot, clip, scratch=scratch, prefix=prefix)
-                except RuntimeError as error:
-                    if "temporary Gallery still" in str(error):
-                        raise ValueError(str(error)) from error
-                    raise
-                paths = list(scratch.glob(f"{prefix}_*.drx"))
-                if len(paths) != 1:
-                    raise RuntimeError("Expected one exported Color grade")
-                try:
-                    return coverage(paths[0], clip)
-                finally:
-                    for path in scratch.glob(f"{prefix}_*"):
-                        path.unlink()
+                return export_coverage(scratch, snapshot, clip)
 
-            state = until(time.monotonic() + 12, export)
+            state, gaps = until(time.monotonic() + 12, export)
             if state == "verified":
                 report(scratch, clip, "previouslyTracked", "Verified existing track on every visible source frame")
                 continue
             if state != "empty":
-                report(scratch, clip, "skipped", "Existing tracking covers only part of the clip")
-                continue
+                pause_for_repair(scratch, clip, "Existing track has gaps", gaps)
 
             checkpoint()
             first = shot()
@@ -143,9 +184,12 @@ def main(snapshot, scratch):
                             else locate(first, "track-candidate"))
             guard()
             ask("click", **detect)
-            until(time.monotonic() + 20, lambda: locate(
-                shot(), "face", "--before", first, "--viewer-right", str(mode["viewer_right"])
-            ))
+            try:
+                until(time.monotonic() + 20, lambda: locate(
+                    shot(), "face", "--before", first, "--viewer-right", str(mode["viewer_right"])
+                ))
+            except RuntimeError as error:
+                pause_for_repair(scratch, clip, f"Could not confirm one face. {error}", gaps)
             checkpoint()
             if not glyph:
                 guard()
@@ -155,11 +199,19 @@ def main(snapshot, scratch):
             ask("click", **track_button)
             report(scratch, clip, "processing", "Tracking · waiting for full frame coverage")
 
+            latest_gaps = None
+
             def observed():
-                if export() != "verified":
+                nonlocal latest_gaps
+                latest_gaps = None
+                state, latest_gaps = export()
+                if state != "verified":
                     raise RuntimeError("Tracking has not covered every visible source frame")
 
-            until(time.monotonic() + 180, observed, allow_busy_resolve=True)
+            try:
+                until(time.monotonic() + 180, observed, allow_busy_resolve=True)
+            except RuntimeError as error:
+                pause_for_repair(scratch, clip, f"Tracking coverage is incomplete or unverified. {error}", latest_gaps)
             report(scratch, clip, "tracked", "Verified track on every visible source frame")
         except Stopped:
             report(scratch, clip, "ready", "Stopped before starting tracking on this clip")
@@ -171,16 +223,25 @@ def main(snapshot, scratch):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "scan":
+    if sys.argv[1] in ("scan", "repair"):
         try:
-            print(json.dumps(scan(int(sys.argv[2]) if len(sys.argv) > 2 else None)))
-        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            if sys.argv[1] == "scan":
+                result = scan(int(sys.argv[2]) if len(sys.argv) > 2 else None)
+            else:
+                snapshot = json.loads(Path(sys.argv[2]).read_text())
+                clip, = snapshot["clips"]
+                result = recovery(snapshot, clip, Path(sys.argv[3]), sys.argv[4],
+                                  int(sys.argv[5]) if len(sys.argv) > 5 else None)
+            print(json.dumps(result))
+        except (RuntimeError, ValueError, OSError, TypeError, zstd.ZstdError, subprocess.SubprocessError) as error:
             sys.exit(str(error))
     else:
         try:
             main(json.loads(Path(sys.argv[2]).read_text()), Path(sys.argv[3]))
         except Stopped:
             ask("log", message="Stopped safely")
+        except RecoveryNeeded:
+            ask("log", message="Paused for face tracking repair")
         except (RuntimeError, ValueError, OSError, TypeError, zstd.ZstdError, subprocess.SubprocessError) as error:
             ask("log", message=f"Batch paused. {error}")
             sys.exit(1)

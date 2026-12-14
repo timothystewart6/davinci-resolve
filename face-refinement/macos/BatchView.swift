@@ -3,7 +3,7 @@ import CoreGraphics
 import SwiftUI
 
 enum ClipState: String, Codable {
-    case ready, processing, previouslyTracked, tracked, skipped, failed
+    case ready, processing, previouslyTracked, tracked, needsRepair, skipped, failed
 
     var name: String {
         switch self {
@@ -11,6 +11,7 @@ enum ClipState: String, Codable {
         case .processing: "Processing"
         case .previouslyTracked: "Previously tracked"
         case .tracked: "Tracked"
+        case .needsRepair: "Needs repair"
         case .skipped: "Skipped"
         case .failed: "Failed"
         }
@@ -22,7 +23,7 @@ enum ClipState: String, Codable {
         case .processing: "arrow.trianglehead.clockwise"
         case .previouslyTracked, .tracked: "checkmark.circle"
         case .skipped: "minus.circle"
-        case .failed: "exclamationmark.circle"
+        case .needsRepair, .failed: "exclamationmark.circle"
         }
     }
 
@@ -30,7 +31,7 @@ enum ClipState: String, Codable {
         switch self {
         case .tracked, .previouslyTracked: .green
         case .processing: .accentColor
-        case .failed: .orange
+        case .needsRepair, .failed: .orange
         default: .secondary
         }
     }
@@ -41,6 +42,11 @@ struct BatchTrack: Codable, Identifiable {
     let label: String
 
     var name: String { label.isEmpty ? "V\(id)" : "V\(id) · \(label)" }
+}
+
+struct FrameGap: Codable, Equatable, Sendable {
+    let first: Int
+    let last: Int
 }
 
 struct BatchClip: Codable, Identifiable {
@@ -55,6 +61,7 @@ struct BatchClip: Codable, Identifiable {
     let sourceLast: Int?
     var state: ClipState
     var detail: String
+    var gaps: [FrameGap]?
 }
 
 struct BatchSnapshot: Codable {
@@ -67,25 +74,62 @@ struct BatchSnapshot: Codable {
     var clips: [BatchClip]
 }
 
-private func scanBatch(track: Int?) async throws -> BatchSnapshot {
-    let root = try engineRoot()
-    return try await Task.detached {
-        let process = Process()
-        let output = Pipe()
-        let errors = Pipe()
-        process.executableURL = URL(fileURLWithPath:
-            "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolvePython")
-        process.arguments = [root + "/macos/run-batch.py", "scan"] + (track.map { [String($0)] } ?? [])
-        process.standardOutput = output
-        process.standardError = errors
-        try process.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        let diagnostics = errors.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            throw LabError(String(decoding: diagnostics, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+private struct RepairResult: Decodable, Sendable {
+    let gaps: [FrameGap]?
+    let sourceFrame: Int?
+    let timecode: String?
+}
+
+enum RepairAction {
+    case seek(Int), step(Int), verify
+
+    var arguments: [String] {
+        switch self {
+        case .seek(let source): ["seek", String(source)]
+        case .step(let offset): ["step", String(offset)]
+        case .verify: ["verify"]
         }
+    }
+}
+
+private func runWorker(arguments: [String]) throws -> Data {
+    let root = try engineRoot()
+    let process = Process()
+    let output = Pipe()
+    let errors = Pipe()
+    process.executableURL = URL(fileURLWithPath:
+        "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolvePython")
+    process.arguments = [root + "/macos/run-batch.py"] + arguments
+    process.standardOutput = output
+    process.standardError = errors
+    try process.run()
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    let diagnostics = errors.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else {
+        throw LabError(String(decoding: diagnostics, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+    return data
+}
+
+private func scanBatch(track: Int?) async throws -> BatchSnapshot {
+    try await Task.detached {
+        let data = try runWorker(arguments: ["scan"] + (track.map { [String($0)] } ?? []))
         return try JSONDecoder().decode(BatchSnapshot.self, from: data)
+    }.value
+}
+
+private func runRepair(snapshot: BatchSnapshot, action: RepairAction) async throws -> RepairResult {
+    try await Task.detached {
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("face-refinement-repair-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let plan = scratch.appendingPathComponent("clip.json")
+        try JSONEncoder().encode(snapshot).write(to: plan)
+        let data = try runWorker(arguments: ["repair", plan.path, scratch.path] + action.arguments)
+        return try JSONDecoder().decode(RepairResult.self, from: data)
     }.value
 }
 
@@ -108,12 +152,15 @@ struct BatchView: View {
     @State private var timedTracks = 0
     @State private var trackSeconds: TimeInterval = 0
     @State private var scanToken = UUID()
+    @State private var gapIndex = 0
+    @State private var repairing = false
 
     private var clips: [BatchClip] { snapshot?.clips ?? [] }
     private var ready: Int { clips.filter { $0.state == .ready }.count }
     private var tracked: Int { clips.filter { $0.state == .tracked || $0.state == .previouslyTracked }.count }
     private var failed: Int { clips.filter { $0.state == .failed }.count }
     private var canRetry: Bool { clips.contains { $0.state == .failed && $0.node != nil } }
+    private var repairClip: BatchClip? { clips.first { $0.state == .needsRepair } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
@@ -127,6 +174,7 @@ struct BatchView: View {
                 metric("Failed", failed, color: failed > 0 ? .orange : .primary)
             }
             worklist
+            if !running, let clip = repairClip { repairPanel(clip) }
             advancedOptions
             progress
             actions
@@ -141,6 +189,7 @@ struct BatchView: View {
                 Task { await scan(value) }
             }
         }
+        .onChange(of: repairClip?.id) { _, _ in gapIndex = 0 }
     }
 
     private var header: some View {
@@ -168,7 +217,7 @@ struct BatchView: View {
                 }
                 .labelsHidden()
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .disabled(running || (snapshot?.tracks.isEmpty ?? true))
+                .disabled(running || repairing || (snapshot?.tracks.isEmpty ?? true))
             }
             VStack(alignment: .leading, spacing: 5) {
                 Text("Tracking mode").font(.subheadline).foregroundStyle(.secondary)
@@ -269,6 +318,85 @@ struct BatchView: View {
         .font(.subheadline)
     }
 
+    private func repairPanel(_ clip: BatchClip) -> some View {
+        let gaps = clip.gaps ?? []
+        let gap = gaps.indices.contains(gapIndex) ? gaps[gapIndex] : gaps.first
+        return VStack(alignment: .leading, spacing: 7) {
+            Label("Repair · \(clip.name)", systemImage: "exclamationmark.circle")
+                .font(.headline).foregroundStyle(.orange)
+            if let node = clip.node {
+                Text("Wait for Resolve to stop tracking. Select Color node \(node)\(clip.label.isEmpty ? "" : " · \(clip.label)"), then correct the face and track the missing frames.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let gap {
+                HStack {
+                    Picker("Missing source frames", selection: $gapIndex) {
+                        ForEach(gaps.indices, id: \.self) { i in
+                            Text("\(gaps[i].first)–\(gaps[i].last)").tag(i)
+                        }
+                    }
+                    Button("Before Gap") { repair(.seek(gap.first - 1), clip: clip) }
+                        .disabled(gap.first <= (clip.sourceFirst ?? gap.first))
+                    Button("Go to Gap") { repair(.seek(gap.first), clip: clip) }
+                    Button("After Gap") { repair(.seek(gap.last + 1), clip: clip) }
+                        .disabled(gap.last >= (clip.sourceLast ?? gap.last))
+                }
+            } else {
+                Text("Coverage is unverified. Check the track on the intended clip in Color.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("Step Back") { repair(.step(-1), clip: clip) }
+                Button("Step Forward") { repair(.step(1), clip: clip) }
+                Spacer()
+                Button("Skip Clip") {
+                    updateRepair(clip.id, state: .skipped, detail: "Skipped by operator; existing data kept")
+                    append("Clip skipped. Resume when ready.")
+                }
+                Button("Verify Repair") { repair(.verify, clip: clip) }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .disabled(repairing)
+        .padding(10)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func updateRepair(_ id: String, state: ClipState, detail: String, gaps: [FrameGap]? = nil) {
+        guard let index = snapshot?.clips.firstIndex(where: { $0.id == id }) else { return }
+        snapshot?.clips[index].state = state
+        snapshot?.clips[index].detail = detail
+        snapshot?.clips[index].gaps = gaps
+        if state != .needsRepair { processed += 1 }
+    }
+
+    private func repair(_ action: RepairAction, clip: BatchClip) {
+        guard !running, !repairing, var plan = snapshot else { return }
+        plan.clips = [clip]
+        repairing = true
+        Task {
+            defer { repairing = false }
+            do {
+                try verifyResolveWindow(project: plan.project)
+                let result = try await runRepair(snapshot: plan, action: action)
+                if let gaps = result.gaps {
+                    gapIndex = 0
+                    if gaps.isEmpty {
+                        updateRepair(clip.id, state: .tracked, detail: "Verified repaired track on all visible frames")
+                        append("Repair verified. Resume when ready.")
+                    } else {
+                        updateRepair(clip.id, state: .needsRepair, detail: "Tracking still has gaps", gaps: gaps)
+                        append("Tracking still has gaps. Review the missing source frames.")
+                    }
+                } else if let sourceFrame = result.sourceFrame, let timecode = result.timecode {
+                    append("Source frame \(sourceFrame) · \(timecode)")
+                }
+            } catch {
+                append(error.localizedDescription)
+            }
+        }
+    }
+
     private var progress: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
@@ -299,7 +427,7 @@ struct BatchView: View {
     private var actions: some View {
         HStack {
             Button("Rescan") { Task { await loadTracks() } }
-                .disabled(running || scanning)
+                .disabled(running || scanning || repairing)
             if running {
                 Button(paused ? "Resume" : "Pause After Clip") {
                     paused.toggle()
@@ -316,14 +444,14 @@ struct BatchView: View {
             } else {
                 if canRetry {
                     Button("Retry Failed") { begin(retry: true) }
-                        .disabled(scanning)
+                        .disabled(scanning || repairing || repairClip != nil)
                 }
                 Spacer()
-                Button(message == "Stopped safely" ? "Resume Batch" : "Start Batch Tracking",
+                Button(total > 0 && ready > 0 ? "Resume Batch" : "Start Batch Tracking",
                        systemImage: "play.circle") { begin(retry: false) }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(scanning || ready == 0)
+                    .disabled(scanning || repairing || repairClip != nil || ready == 0)
             }
         }
     }
@@ -376,7 +504,7 @@ struct BatchView: View {
     }
 
     private func begin(retry: Bool) {
-        guard !running, var plan = snapshot, plan.track == selectedTrack else { return }
+        guard !running, !repairing, repairClip == nil, var plan = snapshot, plan.track == selectedTrack else { return }
         let retryIDs = Set(plan.clips.filter { $0.state == .failed && $0.node != nil }.map(\.id))
         if retry {
             for index in plan.clips.indices where plan.clips[index].state == .failed && plan.clips[index].node != nil {
@@ -411,10 +539,11 @@ struct BatchView: View {
                         return stopRequested
                     },
                     show: append,
-                    update: { id, state, detail in
+                    update: { id, state, detail, gaps in
                         guard let index = snapshot?.clips.firstIndex(where: { $0.id == id }) else { return }
                         snapshot?.clips[index].state = state
                         snapshot?.clips[index].detail = detail
+                        snapshot?.clips[index].gaps = gaps
                         if state == .processing && trackStarted == nil { trackStarted = Date() }
                         if state == .tracked, let trackStarted {
                             trackSeconds += Date().timeIntervalSince(trackStarted)
