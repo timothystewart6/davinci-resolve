@@ -133,3 +133,51 @@ A fresh signed build with no calibration file processed three initially untracke
 | Beauty Pass | 9–44 | 36 | 36 |
 
 Both sets of counts came from fresh Color DRX exports. Regression tests also reject a single arrow and two arrows pointing in the same direction.
+
+### Detect-only grades
+
+A Resolve Studio 21.2.1.7 export can store a valid reference face in `detectionsSerialized` with zero frame records. The batch treats that specific layout as untracked. A still with one timestamped landmark record remains partial and stops for review. Unsupported reference layouts still fail verification.
+
+This was checked against two real Color exports and synthetic regression fixtures. The first export had a reference face only and the second had a reference face plus one tracked frame. The verifier classified them as untracked and partial respectively. The production timeline was left unchanged.
+
+### Alternate references on untracked clips
+
+If Detect can't confirm a single face at the chosen reference frame, the batch can try two other frames within the same clip. Each seek still checks the selected clip and upper-track coverage. A single changed green edge can confirm a face box only when both sides and its matching horizontal edge are visible. A new red detection edge still requires review.
+
+A locally bounded Resolve Studio 21.2.1.7 run tested three initially untracked clips. The first tracked all 120 frames. The second paused on the original face-box check and tracked all 115 frames after the alternate-reference and rectangle changes. The third produced an ambiguous detection and kept all 19 frames untracked. Fresh DRX exports confirmed those counts.
+
+### Foreground changes during a batch
+
+On Resolve Studio 21.2.1.7, a read-only test on two verified clips switched focus to Finder after checking the first clip. The batch showed its foreground pause, kept the second clip ready, and completed after Resolve returned to the foreground. Both clips were reported as previously tracked. No tracking input was sent.
+
+Tests simulate a foreground change after the batch has located the tracking button. The next attempt reopens the same clip, rechecks coverage, and locates the control on a fresh image. A stop request while waiting returns before opening another clip.
+
+### Longer Color handoff test
+
+A bounded seven-clip run on Resolve Studio 21.2.1.7 exercised consecutive V4 clips with no tracking records at baseline. A preceding clip with one record was excluded from the queue and still had one record afterward. Color stayed open between clips. When focus moved away, the app waited and resumed the same clip after Resolve was brought forward.
+
+Fresh DRX exports showed two fully tracked clips with 273 and 245 records, four clips still untracked after ambiguous face detections, and a partial clip with 127 of 383 records. The ambiguous clips were deferred manually within the bounded test. The final clip had a guard call return without a reply. The next run recognized the partial track and preserved it. An independent read-only pass successfully opened and exported the eight clips in order.
+
+The packaged fix keeps Color open across seeks, waits briefly for a missing project window to return, and retries a read-only guard that returns no reply. It stops on an explicit clip or timecode mismatch. Regression tests cover both the missing-reply retry and explicit errors reported by the Color worklist.
+
+The Detect retry keeps the initial screenshot as the comparison baseline for up to three clicks at the same playhead position. It locates the control again and verifies the same clip and timecode before each retry. A mocked ambiguous result confirms the retry limit and verifies that the engine stays on the same frame until it exhausts those attempts.
+
+A bounded follow-up on Resolve Studio 21.2.1.7 processed two clips that had previously stopped on face ambiguity. Both had no stored tracking before the run. New exports showed 231 of 231 and 41 of 41 tracked frames. Both passed detection on the first attempt in that run, so live recovery after a failed Detect click remains unobserved.
+
+### Unattended detection and clip deferral
+
+The reference search retries Detect on the original frame, samples later frames through the end of the clip, then samples earlier ones. It checks clip identity and upper-track coverage before sending input. Each candidate must produce one green face box in the Color viewer. If the difference between the two captures is inconclusive, the verifier requires a complete green rectangle and one overlapping face in the current Color viewer capture. A visibly red face box rejects the candidate. The fallback uses local Apple Vision and doesn't export a separate Gallery still.
+
+A signed build 26 test on Resolve Studio 21.2.1.7 used a six-clip disposable timeline. Fresh DRX exports confirmed all six started with zero tracking records. The app passed the five-frame blank clip as **Failed** without sending Track, then automatically tracked the following two clips. An attempt on the late-face fixture paused when the Resolve scripting bridge failed to reply within 20 seconds.
+
+After disabling a separate heavy blur on the disposable late-face clip, **Retry Failed** searched past the opening black frames and started tracking. The app kept the partial track and marked it **Needs repair**. **Resume Batch** then tracked the remaining ready clip with the partial track still pending. The report listed the blank and late-face clips. Fresh exports verified four complete tracks with 29, 32, 36, and 29 records. The late-face clip had records on source frames 50–97 and none on 0–49, and the blank clip still had zero. These exports were checked in the same Resolve session. Automated tests cover candidate ordering, Detect retry limits, and continued processing after an unconfirmed face or stable partial track.
+
+### Visible face box during retries
+
+Build 27 replayed a reported picture-in-picture false skip from Resolve Studio 21.2.1.7. Comparing the same viewer image before and after Detect produced no changed green edges. The updated fallback accepted its stationary green rectangle with one overlapping face. Nine other captures with a visible box from the same session passed the fallback. A saved blank frame failed face confirmation. Regression tests also cover partial redraws and reject a second red box. These checks replayed captures locally and sent no tracking input.
+
+An eight-clip V4 run used the signed build 27 executable and engine on a duplicate timeline. Four complete existing tracks and two partial tracks received zero Detect or Track input. Fresh exports verified the same counts of 41, 455, 61, and 206 records for the complete tracks, and 13 and 127 for the partial tracks. The two untracked clips finished with all 436 and 257 frame records. The reported screenshot corresponded to the 436-frame clip. It passed after the app accepted a stationary green box at a later sample.
+
+Build 27 also advanced past three earlier green-only frames on that clip. At each seek, the pre-Detect capture still showed the previous frame. Comparing two different frames yielded red pixel changes and bypassed the green-box fallback. Build 28 uses the current capture for that case and requires both the green box and the overlapping face, with no visible red box. Replaying the three actual capture pairs accepted all three and continued to reject the capture with a visible red box. The replay called the batch worker and local Vision with native input disabled.
+
+In a separate single-clip live run on a fresh duplicate, build 28 sent Track at the first of those green-only frames, after two alternate samples. Build 27 had sent Track after five alternate samples. A fresh DRX export for build 28 showed 141 of 436 frames, and the app marked the clip **Needs repair**. The different reference frame changed the native tracking outcome. Starting Track successfully and verifying complete saved coverage remain separate checks.

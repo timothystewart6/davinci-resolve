@@ -95,6 +95,11 @@ struct LabError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
+private struct ResolveFocusLost: Error {}
+private struct ResolveWindowUnfocused: LocalizedError {
+    let errorDescription: String? = "Resolve has no focused project window"
+}
+
 func verifyResolveWindow(project: String) throws {
     guard AXIsProcessTrusted(),
           let app = NSRunningApplication.runningApplications(withBundleIdentifier: resolveID).first else {
@@ -108,7 +113,7 @@ func verifyResolveWindow(project: String) throws {
 private func verifyResolveWindow(root: AXUIElement, project: String) throws {
     guard let focused = attribute(root, kAXFocusedWindowAttribute),
           CFGetTypeID(focused) == AXUIElementGetTypeID() else {
-        throw LabError("Resolve has no focused project window")
+        throw ResolveWindowUnfocused()
     }
     let window = unsafeBitCast(focused, to: AXUIElement.self)
     guard attribute(window, kAXTitleAttribute) as? String == project,
@@ -172,6 +177,9 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
 
     let ax = AXUIElementCreateApplication(app.processIdentifier)
     AXUIElementSetMessagingTimeout(ax, 0.5)
+    func resolveIsFrontmost() -> Bool {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+    }
     var screenFrame: CGRect?
     var capturedWindow: CGWindowID?
     var pixelSize: CGSize?
@@ -196,11 +204,63 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
                 update(id, state, message, gaps)
             } else if operation == "checkpoint" {
                 response["stop"] = await checkpoint(request["betweenClips"] as? Bool == true)
+            } else if operation == "wait-for-focus" {
+                var deadline = ContinuousClock.now + .seconds(10)
+                var waitingForForeground = false
+                var waitingForWindow = false
+                while true {
+                    guard !app.isTerminated else { throw LabError("Resolve closed while the batch was paused") }
+                    if await checkpoint(false) {
+                        response["stop"] = true
+                        break
+                    }
+                    if resolveIsFrontmost() {
+                        do {
+                            try verifyResolveWindow(root: ax, project: snapshot.project)
+                            break
+                        } catch is ResolveWindowUnfocused {
+                            guard ContinuousClock.now < deadline else { throw ResolveWindowUnfocused() }
+                            if !waitingForWindow {
+                                show("Waiting for the Resolve project window")
+                                waitingForWindow = true
+                            }
+                        }
+                    } else {
+                        deadline = ContinuousClock.now + .seconds(10)
+                        if !waitingForForeground {
+                            show("Paused · Bring Resolve to the foreground to continue")
+                            waitingForForeground = true
+                        }
+                    }
+                    try await Task.sleep(for: .milliseconds(250))
+                }
             } else {
-                try verifyResolveWindow(root: ax, project: snapshot.project)
+                let preparingInput = backtrackGap == nil && (operation == "capture" || operation == "click")
+                if preparingInput, !resolveIsFrontmost() {
+                    throw ResolveFocusLost()
+                }
+                do {
+                    try verifyResolveWindow(root: ax, project: snapshot.project)
+                } catch is ResolveWindowUnfocused where preparingInput {
+                    throw ResolveFocusLost()
+                }
                 switch operation {
                 case "check":
                     break
+                case "verify-face-box":
+                    guard let path = request["path"] as? String, let viewerRight = request["viewer_right"] as? Int,
+                          let left = request["left"] as? Int, let top = request["top"] as? Int,
+                          let right = request["right"] as? Int, let bottom = request["bottom"] as? Int,
+                          right > left, bottom > top else {
+                        throw LabError("Invalid face box")
+                    }
+                    let url = URL(fileURLWithPath: path).standardizedFileURL
+                    guard url.deletingLastPathComponent().path == scratch.standardizedFileURL.path,
+                          url.lastPathComponent.hasPrefix("capture-"), url.pathExtension == "jpg" else {
+                        throw LabError("Invalid image for face confirmation")
+                    }
+                    let box = CGRect(x: left, y: top, width: right - left, height: bottom - top)
+                    response["verified"] = try capturedFaceMatches(url, box: box, viewerRight: viewerRight)
                 case "sample-face":
                     guard backtrackGap != nil, let path = request["path"] as? String else {
                         throw LabError("Face lookup is available only during gap recovery")
@@ -254,14 +314,6 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
                     pixelSize = CGSize(width: image.width, height: image.height)
                     response["path"] = path.path
                 case "click":
-                    for _ in 0..<4 where NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
-                        try await Task.sleep(for: .milliseconds(100))
-                    }
-                    if NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
-                        let owner = NSWorkspace.shared.frontmostApplication?.localizedName ?? "no active app"
-                        throw LabError("Resolve lost focus before input (\(owner))")
-                    }
-                    try verifyResolveWindow(root: ax, project: snapshot.project)
                     guard let frame = screenFrame, let size = pixelSize, let windowID = capturedWindow,
                           let current = (CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]])?.first,
                           let bounds = current[kCGWindowBounds as String] as? [String: Any],
@@ -273,16 +325,16 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
                     let point = CGPoint(x: frame.minX + x * frame.width / size.width,
                                         y: frame.minY + y * frame.height / size.height)
                     var element: AXUIElement?
-                    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x),
-                                                            Float(point.y), &element) == .success,
+                    let hit = AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x),
+                                                               Float(point.y), &element)
+                    guard resolveIsFrontmost() else { throw ResolveFocusLost() }
+                    guard hit == .success,
                           let element else { throw LabError("Cannot confirm which app owns the input target") }
                     var pid: pid_t = 0
                     guard AXUIElementGetPid(element, &pid) == .success, pid == app.processIdentifier else {
                         throw LabError("Resolve's input target is obstructed by another window")
                     }
-                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
-                        throw LabError("Resolve lost focus while checking the input target")
-                    }
+                    guard resolveIsFrontmost() else { throw ResolveFocusLost() }
                     for type: CGEventType in [.leftMouseDown, .leftMouseUp] {
                         guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point,
                                                   mouseButton: .left) else { throw LabError("Cannot create input event") }
@@ -292,6 +344,12 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
                     throw LabError("Unknown batch request")
                 }
             }
+        } catch is ResolveFocusLost {
+            if backtrackGap == nil {
+                response["focusLost"] = true
+            } else {
+                response["error"] = "Resolve lost focus before the next tracking input"
+            }
         } catch {
             response["error"] = error.localizedDescription
         }
@@ -299,6 +357,27 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
         encoded.append(10)
         try input.fileHandleForWriting.write(contentsOf: encoded)
     }
+}
+
+private func capturedFaceMatches(_ url: URL, box: CGRect, viewerRight: Int) throws -> Bool {
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        throw LabError("Could not read the Resolve window capture")
+    }
+    let region = CGRect(x: 0, y: 0, width: viewerRight, height: image.height * 7 / 10)
+    guard (201..<image.width).contains(viewerRight), region.contains(box),
+          let crop = image.cropping(to: region) else { return false }
+    let detection = VNDetectFaceRectanglesRequest()
+    try VNImageRequestHandler(cgImage: crop).perform([detection])
+    guard let results = detection.results, results.count == 1, let face = results.first,
+          face.confidence >= 0.65 else { return false }
+    let normalized = face.boundingBox
+    let observed = CGRect(x: region.minX + normalized.minX * region.width,
+                          y: region.minY + (1 - normalized.maxY) * region.height,
+                          width: normalized.width * region.width, height: normalized.height * region.height)
+    let overlap = box.intersection(observed)
+    return box.contains(CGPoint(x: observed.midX, y: observed.midY))
+        && overlap.width * overlap.height >= 0.55 * min(box.width * box.height, observed.width * observed.height)
 }
 
 private func faceSample(_ url: URL) throws -> (count: Int, feature: VNFeaturePrintObservation?) {

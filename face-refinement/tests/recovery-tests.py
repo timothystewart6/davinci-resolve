@@ -1,6 +1,7 @@
 from contextlib import nullcontext
 from pathlib import Path
 import runpy
+from subprocess import CompletedProcess
 import unittest
 from unittest.mock import Mock, patch
 
@@ -56,9 +57,9 @@ class RecoveryTests(unittest.TestCase):
         gap = {"first": 64, "last": 90}
         token = batch["acceptance_prefix"](self.snapshot, current) + "64:90"
         bridge = Mock(side_effect=[
-            [("open", ["01:00:04:04"])],
+            [("open", ["01:00:04:04", "58"])],
             [("gap", ["64", "90", token])],
-            [("open", ["01:00:10:00"])],
+            [("open", ["01:00:10:00", "55"])],
         ])
         report, ask = Mock(), Mock()
         with patch.dict(batch["main"].__globals__, {
@@ -72,34 +73,221 @@ class RecoveryTests(unittest.TestCase):
             batch["main"](self.snapshot | {"clips": [current, following]}, Path("."))
         self.assertEqual([call.args[2] for call in report.call_args_list],
                          ["processing", "trackedWithGaps", "processing", "previouslyTracked"])
-        ask.assert_called_once_with("log", message="Batch complete")
+        self.assertEqual([call.args[0] for call in ask.call_args_list], ["wait-for-focus", "wait-for-focus", "log"])
+        ask.assert_called_with("log", message="Batch complete")
 
-    def test_incomplete_tracking_pauses_before_opening_next_clip(self):
-        current = {"id": "1", "state": "ready"}
+    def test_incomplete_tracking_continues_after_stable_exports(self):
+        current = {"id": "1", "state": "ready", "sourceFirst": 7, "sourceLast": 12}
         following = {"id": "2", "state": "ready"}
         missing = [{"first": 7, "last": 8}]
         click = {"x": 10, "y": 20}
-        bridge = Mock(return_value=[("open", ["01:00:00:00"])])
+        bridge = Mock(return_value=[("open", ["01:00:00:00", "9"])])
         report = Mock()
         ask = Mock()
 
         with patch.dict(batch["main"].__globals__, {
             "bridge": bridge,
-            "export_coverage": Mock(side_effect=[("empty", missing), ("partial", missing)]),
+            "export_coverage": Mock(side_effect=[("empty", missing), ("partial", missing),
+                                                ("partial", missing), ("partial", missing), ("verified", [])]),
             "report": report,
             "checkpoint": Mock(),
             "shot": Mock(),
             "locate": Mock(return_value={"viewer_right": 100} | click),
             "ask": ask,
             "until": lambda deadline, check, **options: check(),
-        }):
-            with self.assertRaises(batch["RecoveryNeeded"]):
-                batch["main"]({"track": 1, "clips": [current, following]}, Path("."))
+        }), patch.object(batch["time"], "sleep"):
+            batch["main"]({"track": 1, "clips": [current, following]}, Path("."))
 
-        self.assertEqual([call.args[3] for call in bridge.call_args_list], [current] * 3)
-        self.assertEqual([call.args[0] for call in ask.call_args_list], ["click", "click"])
-        self.assertEqual(report.call_args.args[2], "needsRepair")
-        self.assertEqual(report.call_args.args[4], missing)
+        self.assertEqual([call.args[3] for call in bridge.call_args_list], [current] * 3 + [following])
+        review, = [call for call in report.call_args_list if call.args[2] == "needsRepair"]
+        self.assertEqual(review.args[4], missing)
+        self.assertEqual(report.call_args.args[2], "previouslyTracked")
+
+    def test_unconfirmed_face_does_not_block_following_clip(self):
+        current = self.clip | {"state": "ready"}
+        following = current | {"id": "following"}
+        bridge = Mock(return_value=[("open", ["01:00:00:00", "55"])])
+        report, ask = Mock(), Mock()
+        with patch.dict(batch["main"].__globals__, {
+            "bridge": bridge, "export_coverage": Mock(side_effect=[("empty", []), ("verified", [])]),
+            "report": report, "checkpoint": Mock(), "ask": ask,
+            "find_reference_face": Mock(side_effect=batch["FaceUnconfirmed"]("No single face")),
+            "until": lambda deadline, check, **options: check(),
+        }):
+            batch["main"](self.snapshot | {"clips": [current, following]}, Path("."))
+        self.assertEqual([call.args[2] for call in report.call_args_list],
+                         ["processing", "processing", "failed", "processing", "previouslyTracked"])
+        self.assertEqual([call.args[0] for call in ask.call_args_list], ["wait-for-focus", "wait-for-focus", "log"])
+
+    def test_batch_skips_covered_clip_but_stops_on_changed_timeline(self):
+        clips = [self.clip | {"id": name, "state": "ready"} for name in ("covered", "changed", "later")]
+        bridge = Mock(side_effect=[
+            RuntimeError("Higher video tracks cover the entire clip. Open the intended clip manually."),
+            RuntimeError("Resolve switched timelines"),
+        ])
+        report = Mock()
+        with patch.dict(batch["main"].__globals__, {
+            "bridge": bridge, "report": report, "checkpoint": Mock(), "ask": Mock(return_value={}),
+        }):
+            with self.assertRaisesRegex(RuntimeError, "switched timelines"):
+                batch["main"](self.snapshot | {"clips": clips}, Path("."))
+        self.assertEqual([call.args[3]["id"] for call in bridge.call_args_list], ["covered", "changed"])
+        self.assertEqual([call.args[2] for call in report.call_args_list], ["processing", "skipped", "processing", "failed"])
+
+    def test_detect_retries_same_frame_before_seeking_an_alternate(self):
+        clip = self.clip | {"label": "Face"}
+        ask = Mock(return_value={})
+        bridge = Mock()
+        seek = Mock(return_value={"timecode": "01:00:02:00"})
+        absent = RuntimeError("Resolve image state unverified. Expected two edges for one face box; found 0")
+        confirmed = {"top": 10, "bottom": 30, "left": 40, "right": 60}
+
+        def locate(image, action, *options):
+            if action == "face-box":
+                raise RuntimeError("No persistent green box")
+            if action == "face":
+                result = next(observations)
+                if isinstance(result, RuntimeError):
+                    raise result
+                return result
+            return {"viewer_right": 100, "x": 10, "y": 20}
+
+        find = batch["find_reference_face"]
+        with patch.dict(find.__globals__, {
+            "ask": ask, "bridge": bridge, "checkpoint": Mock(), "recovery": seek,
+            "shot": Mock(return_value="capture.jpg"), "locate": locate,
+            "until": lambda deadline, check: check(),
+        }):
+            observations = iter((absent, confirmed))
+            self.assertEqual(find(self.snapshot, clip, Path("."), "01:00:01:00", 58),
+                             ("01:00:01:00", "capture.jpg"))
+            seek.assert_not_called()
+            self.assertEqual([call.args[0] for call in ask.call_args_list], ["click", "log", "click"])
+            self.assertEqual([call.kwargs["timecode"] for call in bridge.call_args_list], ["01:00:01:00"] * 2)
+
+            ask.reset_mock()
+            bridge.reset_mock()
+            observations = iter((absent, absent, absent, confirmed))
+            self.assertEqual(find(self.snapshot, clip, Path("."), "01:00:01:00", 58),
+                             ("01:00:02:00", "capture.jpg"))
+        seek.assert_called_once_with(self.snapshot, clip, Path("."), "seek", 68)
+        self.assertEqual([call.kwargs["timecode"] for call in bridge.call_args_list],
+                         ["01:00:01:00"] * 3 + ["01:00:02:00"])
+        self.assertEqual([call.args[0] for call in ask.call_args_list], ["click", "log", "click", "log", "click", "log", "click"])
+
+    def test_reference_search_covers_later_frames_before_looking_earlier(self):
+        frames = batch["reference_frames"](0, 200, 100)
+        self.assertLessEqual(len(frames), 13)
+        self.assertEqual(len(set(frames)), len(frames))
+        self.assertEqual(frames[:frames.index(0)], sorted(f for f in frames if f > 100))
+        self.assertEqual(frames[frames.index(0) - 1], 200)
+        self.assertNotIn(100, frames)
+
+    def test_repeated_ambiguous_detection_is_limited_on_a_short_clip(self):
+        clip = self.clip | {"sourceLast": 0}
+        ask, seek = Mock(), Mock()
+
+        def locate(image, action, *options):
+            if action == "face":
+                raise RuntimeError("Resolve image state unverified. Red detection edges appeared.")
+            if action == "face-box":
+                raise RuntimeError("Resolve image state unverified. A red face box is also visible.")
+            return {"viewer_right": 100, "x": 10, "y": 20}
+
+        find = batch["find_reference_face"]
+        with patch.dict(find.__globals__, {
+            "ask": ask, "bridge": Mock(), "checkpoint": Mock(), "recovery": seek,
+            "shot": Mock(return_value="capture.jpg"), "locate": locate,
+            "until": lambda deadline, check: check(),
+        }):
+            with self.assertRaisesRegex(batch["FaceUnconfirmed"], "red face box"):
+                find(self.snapshot, clip, Path("."), "01:00:01:00", 0)
+        seek.assert_not_called()
+        self.assertEqual([call.args[0] for call in ask.call_args_list].count("click"), 3)
+        self.assertNotIn("verify-face-box", [call.args[0] for call in ask.call_args_list])
+
+    def test_persistent_face_box_requires_independent_confirmation(self):
+        box = {"left": 40, "right": 80, "top": 30, "bottom": 70}
+        edge_problem = "Expected two edges for one face box; found 0"
+
+        def locate(image, action, *options):
+            if action == "face":
+                raise RuntimeError(f"Resolve image state unverified. {edge_problem}")
+            if action == "face-box":
+                return box
+            return {"viewer_right": 100, "x": 10, "y": 20}
+
+        clip = self.clip | {"sourceLast": 0}
+        find = batch["find_reference_face"]
+        ask = Mock(return_value={"verified": True})
+        export = Mock(side_effect=AssertionError("Detection must use the same viewer capture"))
+        with patch.dict(find.__globals__, {
+            "ask": ask, "bridge": Mock(), "checkpoint": Mock(), "shot": Mock(return_value="capture.jpg"),
+            "locate": locate, "export_grade": export,
+            "until": lambda deadline, check: check(),
+        }):
+            self.assertEqual(find(self.snapshot, clip, Path("."), "01:00:01:00", 0),
+                             ("01:00:01:00", "capture.jpg"))
+            ask.assert_called_with("verify-face-box", path="capture.jpg", viewer_right=100, **box)
+            edge_problem = "Detection edges do not form one face box"
+            self.assertEqual(find(self.snapshot, clip, Path("."), "01:00:01:00", 0),
+                             ("01:00:01:00", "capture.jpg"))
+            edge_problem = "Red detection edges appeared."
+            self.assertEqual(find(self.snapshot, clip, Path("."), "01:00:01:00", 0),
+                             ("01:00:01:00", "capture.jpg"))
+            ask.return_value = {"verified": False}
+            with self.assertRaisesRegex(batch["FaceUnconfirmed"], "did not line up"):
+                find(self.snapshot, clip, Path("."), "01:00:01:00", 0)
+        export.assert_not_called()
+
+    def test_focus_loss_reopens_same_clip_and_refreshes_tracking_target(self):
+        prepare = batch["start_clip_tracking"]
+        bridge = Mock(return_value=[("open", ["01:00:00:00", "55"])])
+        export = Mock(return_value=("empty", [{"first": 0, "last": 117}]))
+        ask = Mock(side_effect=[{}, batch["ResolveFocusLost"](), {}, {}])
+        locate = Mock(side_effect=[{"x": 1, "y": 2}, {"x": 3, "y": 4}])
+        with patch.dict(prepare.__globals__, {
+            "ask": ask, "bridge": bridge, "export_coverage": export, "locate": locate,
+            "find_reference_face": Mock(side_effect=[("01:00:00:17", "old.jpg"), ("01:00:01:03", "fresh.jpg")]),
+            "checkpoint": Mock(), "report": Mock(), "until": lambda deadline, check, **options: check(),
+        }):
+            self.assertTrue(prepare(self.snapshot, self.clip, Path(".")))
+        self.assertEqual(export.call_count, 2)
+        self.assertEqual([call.args[0] for call in bridge.call_args_list], ["open", "guard", "open", "guard"])
+        self.assertEqual([call.args[0] for call in locate.call_args_list], ["old.jpg", "fresh.jpg"])
+        ask.assert_called_with("click", x=3, y=4)
+
+    def test_stop_during_focus_pause_does_not_open_a_clip(self):
+        prepare = batch["start_clip_tracking"]
+        bridge = Mock()
+        with patch.dict(prepare.__globals__, {"ask": Mock(return_value={"stop": True}), "bridge": bridge}):
+            with self.assertRaises(batch["Stopped"]):
+                prepare(self.snapshot, self.clip, Path("."))
+        bridge.assert_not_called()
+
+    def test_bridge_retries_only_a_guard_with_no_reply(self):
+        bridge = batch["bridge"]
+        globals_ = bridge.__globals__
+        empty = CompletedProcess([], 0, "", "")
+        success = CompletedProcess([], 0, "BATCH|ok\n", "")
+        mismatch = CompletedProcess([], 0, "", "batch-bridge.lua:159: Resolve left the reference frame")
+        with patch.object(globals_["subprocess"], "run", side_effect=[empty, success]) as run, \
+                patch.object(globals_["time"], "sleep"):
+            self.assertEqual(bridge("guard"), [("ok", [])])
+            self.assertEqual(run.call_count, 2)
+        with patch.object(globals_["subprocess"], "run", return_value=mismatch) as run:
+            with self.assertRaisesRegex(RuntimeError, "left the reference frame"):
+                bridge("guard")
+            run.assert_called_once()
+        with patch.object(globals_["subprocess"], "run", return_value=empty) as run:
+            with self.assertRaisesRegex(RuntimeError, "did not complete export"):
+                bridge("export")
+            run.assert_called_once()
+        covered = CompletedProcess([], 0, "Face Refinement Worklist.lua:131: Higher video tracks cover the entire clip.", "")
+        with patch.object(globals_["subprocess"], "run", return_value=covered) as run:
+            with self.assertRaisesRegex(RuntimeError, "^Higher video tracks cover"):
+                bridge("seek")
+            run.assert_called_once()
 
     def test_backward_recovery_verifies_new_coverage_and_leaves_remaining_gap_for_review(self):
         gap = {"first": 64, "last": 117}
@@ -189,6 +377,34 @@ class RecoveryTests(unittest.TestCase):
         with patch.dict(check.__globals__, {"glyph_points": Mock(return_value=upper | arrow(18, True))}):
             with self.assertRaisesRegex(ValueError, "wrong directions"):
                 check(Path("panel.jpg"), 13, 13, 1)
+
+    def test_face_box_with_one_changed_edge_requires_both_vertical_sides(self):
+        width = height = 100
+        left, right, top, bottom = 25, 70, 20, 65
+        probe = image_probe["matching_face_edge"]
+        frame = bytearray(width * height * 3)
+        for x in range(left, right + 1):
+            for y in (top, bottom):
+                frame[3 * (y * width + x) + 1] = 220
+        self.assertEqual(probe(frame, width, height, (top, left, right)), [])
+        for y in range(top, bottom + 1):
+            for x in (left, right):
+                frame[3 * (y * width + x) + 1] = 220
+        self.assertEqual(probe(frame, width, height, (top, left, right)), [(bottom, left, right)])
+
+    def test_unchanged_green_box_rejects_a_second_red_box(self):
+        width, height, viewer_right = 320, 200, 280
+        frame = bytearray(viewer_right * (height * 7 // 10) * 3)
+        for left, channel in ((30, 1), (160, 0)):
+            for offset in range(51):
+                for x, y in ((left + offset, 20), (left + offset, 70),
+                             (left, 20 + offset), (left + 50, 20 + offset)):
+                    frame[3 * (y * viewer_right + x) + channel] = 220
+        probe = image_probe["detected_face"]
+        with patch.dict(probe.__globals__, {"dimensions": Mock(return_value=(width, height)),
+                                            "pixels": Mock(return_value=frame)}):
+            with self.assertRaisesRegex(ValueError, "A red face box is also visible"):
+                probe(None, Path("viewer.jpg"), viewer_right)
 
 
 if __name__ == "__main__":

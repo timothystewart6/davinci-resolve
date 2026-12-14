@@ -14,6 +14,7 @@ from compression import zstd
 HERE = Path(__file__).resolve().parent
 shared = runpy.run_path(str(HERE / "run_lab.py"))
 FUSCRIPT, ask, locate, shot, until = (shared[name] for name in ("FUSCRIPT", "ask", "locate", "shot", "until"))
+ResolveFocusLost = shared["ResolveFocusLost"]
 read_track = runpy.run_path(str(HERE / "verify-track.py"))["read_track"]
 BRIDGE = HERE / "batch-bridge.lua"
 COUNTER = itertools.count(1)
@@ -30,15 +31,22 @@ def bridge(action, track=None, context=None, clip=None, **arguments):
         env.update(CLIP_ID=clip["id"], START=str(clip["start"]), END=str(clip["end"]),
                    NODE=str(clip["node"]), LABEL=clip["label"], SOURCE_FIRST=str(clip["sourceFirst"]),
                    SOURCE_LAST=str(clip["sourceLast"]))
-    call = subprocess.run([FUSCRIPT, "-l", "lua", BRIDGE], capture_output=True, text=True, timeout=20,
-                          env=os.environ | {f"FACE_REFINEMENT_{key}": value for key, value in env.items()})
-    rows = [line.split("|") for line in call.stdout.splitlines() if line.startswith("BATCH|")]
-    if call.returncode or not rows:
-        issue = next((line.partition("batch-bridge.lua:")[2].partition(": ")[2]
+    # A missing reply can occur while Color is switching clips. Only retry
+    # the read-only guard, and only when Resolve returned no explicit error.
+    attempts = 3 if action == "guard" else 1
+    for attempt in range(attempts):
+        call = subprocess.run([FUSCRIPT, "-l", "lua", BRIDGE], capture_output=True, text=True, timeout=20,
+                              env=os.environ | {f"FACE_REFINEMENT_{key}": value for key, value in env.items()})
+        rows = [line.split("|") for line in call.stdout.splitlines() if line.startswith("BATCH|")]
+        if not call.returncode and rows:
+            return [(row[1], [bytes.fromhex(value).decode() for value in row[2:]]) for row in rows]
+        issue = next((line.partition(script)[2].partition(": ")[2]
                       for line in (call.stderr + "\n" + call.stdout).splitlines()
-                      if "batch-bridge.lua:" in line), "")
-        raise RuntimeError(issue or f"Resolve did not complete {action}")
-    return [(row[1], [bytes.fromhex(value).decode() for value in row[2:]]) for row in rows]
+                      for script in ("batch-bridge.lua:", "Face Refinement Worklist.lua:")
+                      if script in line), "")
+        if issue or attempt + 1 == attempts or rows:
+            raise RuntimeError(issue or f"Resolve did not complete {action}")
+        time.sleep(0.25)
 
 
 def scan(track):
@@ -110,7 +118,10 @@ def export_grade(scratch, snapshot, clip):
 
 def export_coverage(scratch, snapshot, clip):
     with export_grade(scratch, snapshot, clip) as path:
-        return inspect_coverage(path, clip)
+        try:
+            return inspect_coverage(path, clip)
+        except (ValueError, zstd.ZstdError) as error:
+            raise UnverifiedGrade(str(error)) from error
 
 
 def acceptance_prefix(snapshot, clip):
@@ -173,7 +184,11 @@ class Stopped(Exception):
     pass
 
 
-class RecoveryNeeded(Exception):
+class FaceUnconfirmed(RuntimeError):
+    pass
+
+
+class UnverifiedGrade(ValueError):
     pass
 
 
@@ -183,11 +198,6 @@ def report(scratch, clip, state, detail, gaps=None):
     pending.write_text(json.dumps({"id": clip["id"], "state": state, "detail": detail}))
     pending.replace(status)
     ask("clip", id=clip["id"], state=state, message=detail, gaps=gaps)
-
-
-def pause_for_repair(scratch, clip, detail, gaps):
-    report(scratch, clip, "needsRepair", detail, gaps)
-    raise RecoveryNeeded(detail)
 
 
 def backtrack(snapshot, clip, scratch, gap):
@@ -293,77 +303,195 @@ def backtrack(snapshot, clip, scratch, gap):
     ask("log", message="Backward tracking verified. Review the result before resuming.")
 
 
-def main(snapshot, scratch):
+def reference_frames(first, last, anchor):
+    stride = max(1, (last - first + 11) // 12)
+    # Look ahead first, then check the earlier portion if the face never returns.
+    forward = sorted(set(range(anchor + stride, last + 1, stride)) | {last})
+    earlier = range(first, anchor, stride)
+    return [frame for frame in itertools.chain(forward, earlier) if frame != anchor]
+
+
+def reference_controls(snapshot, clip, timecode):
+    before = shot()
+    mode = locate(before, "clip-mode")
+    try:
+        detect = locate(before, "detect")
+    except RuntimeError:
+        if not clip["label"].strip():
+            raise FaceUnconfirmed(f"Select Color node {clip['node']:02d} or give it a distinct visible label") from None
+        target = locate(before, "node-thumbnail", "--label", clip["label"])
+        bridge("guard", snapshot["track"], snapshot, clip, timecode=timecode)
+        ask("click", x=target["x"], y=target["y"])
+        before = shot()
+        mode = locate(before, "clip-mode")
+        detect = locate(before, "detect")
+    return before, mode, detect
+
+
+def find_reference_face(snapshot, clip, scratch, timecode, anchor):
     track = snapshot["track"]
-    for clip in snapshot["clips"]:
-        if clip["state"] != "ready":
+    first_source, last_source = clip["sourceFirst"], clip["sourceLast"]
+    candidates = [None, *reference_frames(first_source, last_source, anchor)]
+    problem = "No unobstructed sample frame was available"
+    unconfirmed_edges = (
+        "Resolve image state unverified. Expected two edges for one face box;",
+        "Resolve image state unverified. Detection edges do not form one face box",
+        "Resolve image state unverified. Red detection edges appeared.",
+    )
+
+    for source_frame in candidates:
+        checkpoint()
+        if source_frame is not None:
+            try:
+                timecode = recovery(snapshot, clip, scratch, "seek", source_frame)["timecode"]
+            except RuntimeError as error:
+                if not str(error).startswith("Higher video tracks cover the entire clip."):
+                    raise
+                continue
+            ask("log", message=f"Checking an alternate reference at source frame {source_frame}")
+
+        try:
+            before, mode, detect = reference_controls(snapshot, clip, timecode)
+        except RuntimeError as error:
+            if not isinstance(error, FaceUnconfirmed) and not str(error).startswith("Resolve image state unverified."):
+                raise
+            problem = str(error)
             continue
-        checkpoint(between_clips=True)
+
+        def selected_face():
+            after = shot()
+            viewer = ("--viewer-right", str(mode["viewer_right"]))
+            try:
+                locate(after, "face", "--before", before, *viewer)
+            except RuntimeError as error:
+                # Resolve can redraw only part of the box or briefly show the
+                # previous frame after a seek. Check the current overlay and
+                # face directly when the image difference is inconclusive.
+                if not str(error).startswith(unconfirmed_edges):
+                    raise
+                try:
+                    box = locate(after, "face-box", *viewer)
+                except RuntimeError as box_error:
+                    if str(box_error).startswith("Resolve image state unverified. A red face box is also visible"):
+                        raise
+                    raise error from None
+                bridge("guard", track, snapshot, clip, timecode=timecode)
+                if not ask("verify-face-box", path=after, viewer_right=mode["viewer_right"], **box).get("verified"):
+                    raise FaceUnconfirmed("The green box did not line up with a single face in the Color viewer")
+            return after
+
+        # Retry the starting frame as an editor would, then sample other frames
+        # without spending three full attempts on each one.
+        for attempt in range(3 if source_frame is None else 1):
+            checkpoint()
+            if attempt:
+                ask("log", message=f"Retrying Detect Faces on the same frame ({attempt + 1}/3)")
+                detect = locate(shot(), "detect")
+            bridge("guard", track, snapshot, clip, timecode=timecode)
+            ask("click", **detect)
+            try:
+                timeout = 5 if source_frame is None else 4
+                confirmed = until(time.monotonic() + timeout, selected_face)
+            except RuntimeError as error:
+                if not isinstance(error, FaceUnconfirmed) and not str(error).startswith((*unconfirmed_edges,
+                    "Resolve image state unverified. A red face box is also visible",
+                )):
+                    raise
+                problem = str(error)
+            else:
+                return timecode, confirmed
+    raise FaceUnconfirmed(problem)
+
+
+def start_clip_tracking(snapshot, clip, scratch):
+    track = snapshot["track"]
+    while True:
+        if ask("wait-for-focus").get("stop") is True:
+            raise Stopped()
         report(scratch, clip, "processing", "Checking the existing track")
         try:
-            tc = bridge("open", track, snapshot, clip)[0][1][0]
-
-            def guard():
-                bridge("guard", track, snapshot, clip, timecode=tc)
-
-            def export():
-                return export_coverage(scratch, snapshot, clip)
-
-            state, gaps = until(time.monotonic() + 12, export)
+            try:
+                tc, anchor = bridge("open", track, snapshot, clip)[0][1]
+            except RuntimeError as error:
+                if not str(error).startswith("Higher video tracks cover the entire clip."):
+                    raise
+                report(scratch, clip, "skipped", "Higher video tracks cover the entire clip")
+                return False
+            try:
+                state, gaps = until(time.monotonic() + 12, lambda: export_coverage(scratch, snapshot, clip),
+                                    allow_busy_resolve=True)
+            except UnverifiedGrade as error:
+                if str(error) == "Unsupported DRX build":
+                    raise
+                report(scratch, clip, "failed", f"Could not verify this clip's existing grade. {error}")
+                return False
             if state == "verified":
                 report(scratch, clip, "previouslyTracked", "Verified existing track on every visible source frame")
-                continue
+                return False
             if state != "empty":
                 gaps, accepted = review_gaps(snapshot, clip, state, gaps)
                 if not gaps:
                     report(scratch, clip, "trackedWithGaps", accepted_detail(accepted))
-                    continue
-                pause_for_repair(scratch, clip, "Existing track has gaps", gaps)
+                    return False
+                report(scratch, clip, "needsRepair", "Existing track has gaps. Existing landmarks kept", gaps)
+                return False
 
-            checkpoint()
-            first = shot()
-            mode = locate(first, "clip-mode")
+            report(scratch, clip, "processing", "Looking for one clear face")
             try:
-                detect = locate(first, "detect")
-            except RuntimeError:
-                if not clip["label"].strip():
-                    raise RuntimeError(f"Select Color node {clip['node']:02d} or give it a distinct visible label") from None
-                target = locate(first, "node-thumbnail", "--label", clip["label"])
-                guard()
-                ask("click", x=target["x"], y=target["y"])
-                first = shot()
-                locate(first, "clip-mode")
-                detect = locate(first, "detect")
-            def selected_face():
-                after = shot()
-                locate(after, "face", "--before", first, "--viewer-right", str(mode["viewer_right"]))
-                return after
-
-            guard()
-            ask("click", **detect)
-            try:
-                confirmed = until(time.monotonic() + 20, selected_face)
+                tc, confirmed = find_reference_face(snapshot, clip, scratch, tc, int(anchor))
+                checkpoint()
+                track_button = locate(confirmed, "track-both")
             except RuntimeError as error:
-                pause_for_repair(scratch, clip, f"Could not confirm one face. {error}", gaps)
-            checkpoint()
-            track_button = locate(confirmed, "track-both")
-            guard()
+                if not isinstance(error, FaceUnconfirmed) and not str(error).startswith("Resolve image state unverified."):
+                    raise
+                report(scratch, clip, "failed", f"Could not prepare tracking. {error}")
+                return False
+            bridge("guard", track, snapshot, clip, timecode=tc)
             ask("click", **track_button)
+            return True
+        except ResolveFocusLost:
+            # Nothing was posted for the interrupted click. Reopen the clip and
+            # check for any saved tracking before trying again with a fresh image.
+            continue
+
+
+def main(snapshot, scratch):
+    for clip in snapshot["clips"]:
+        if clip["state"] != "ready":
+            continue
+        checkpoint(between_clips=True)
+        try:
+            if not start_clip_tracking(snapshot, clip, scratch):
+                continue
             report(scratch, clip, "processing", "Tracking · waiting for full frame coverage")
 
-            latest_gaps = None
-
             def observed():
-                nonlocal latest_gaps
-                latest_gaps = None
-                state, latest_gaps = export()
-                if state != "verified":
-                    raise RuntimeError("Tracking has not covered every visible source frame")
+                observation = export_coverage(scratch, snapshot, clip)
+                if observation[0] == "verified":
+                    return observation
+                raise RuntimeError("Tracking has not covered every visible source frame")
 
             try:
-                until(time.monotonic() + 180, observed, allow_busy_resolve=True)
-            except RuntimeError as error:
-                pause_for_repair(scratch, clip, f"Tracking coverage is incomplete or unverified. {error}", latest_gaps)
+                state, gaps = until(time.monotonic() + 180, observed, allow_busy_resolve=True)
+            except RuntimeError:
+                # Move on only after the project window is available and two
+                # fresh stills agree. A busy tracker or unknown grade stops us.
+                def settled_coverage():
+                    ask("check")
+                    return export_coverage(scratch, snapshot, clip)
+
+                previous = until(time.monotonic() + 8, settled_coverage, allow_busy_resolve=True)
+                time.sleep(0.8)
+                current = until(time.monotonic() + 8, settled_coverage, allow_busy_resolve=True)
+                if current != previous:
+                    raise RuntimeError("Tracking coverage is still changing. Check the active clip in Resolve")
+                state, gaps = current
+            if state == "partial":
+                report(scratch, clip, "needsRepair", "Tracking is incomplete. Existing landmarks kept", gaps)
+                continue
+            if state == "empty":
+                report(scratch, clip, "failed", "Resolve did not save any tracking frames")
+                continue
             report(scratch, clip, "tracked", "Verified track on every visible source frame")
         except Stopped:
             report(scratch, clip, "ready", "Stopped before starting tracking on this clip")
@@ -398,8 +526,6 @@ if __name__ == "__main__":
                 main(snapshot, scratch)
         except Stopped:
             ask("log", message="Stopped safely")
-        except RecoveryNeeded:
-            ask("log", message="Paused for face tracking repair")
         except (RuntimeError, ValueError, OSError, TypeError, zstd.ZstdError, subprocess.SubprocessError) as error:
             ask("log", message=f"Batch paused. {error}")
             sys.exit(1)
