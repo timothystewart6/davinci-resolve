@@ -4,7 +4,7 @@ Small utilities that reduce repetitive editing and grading work in DaVinci Resol
 
 | Utility | What it does |
 | --- | --- |
-| [Batch Face Refinement](face-refinement/README.md) | Track existing AI Face Refinement nodes on a selected video track, verify coverage, and skip completed tracks. Includes a manual Color worklist. |
+| [Batch Face Refinement](face-refinement/README.md) | Batch track existing AI Face Refinement nodes, skip verified clips, and review or accept gaps when a face leaves the frame. Includes a manual Color worklist. |
 
 [Preview Batch Face Refinement](face-refinement/docs/batch.jpg)
 
@@ -14,6 +14,8 @@ Batch Face Refinement and the manual worklist were tested with an English-langua
 
 ## Contributing
 
-Test with a disposable project or duplicate timeline. Keep changes and tests within the affected utility, and include the exact Resolve version and test results. Keep test projects, footage, exported stills, and credentials out of Git.
+Test with a disposable project or duplicate timeline. Include the exact Resolve version and test results. See the [repository guide](AGENTS.md) for the checks to run and how to handle local test artifacts.
 
-A repository-wide license is pending.
+## License
+
+A repository-wide license is pending. [Track the license decision](https://github.com/timothystewart6/davinci-resolve/issues/2).

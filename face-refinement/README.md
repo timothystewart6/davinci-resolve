@@ -1,14 +1,29 @@
 # Batch Face Refinement
 
-Find the clips on a video track that already use **AI Face Refinement**. The worklist takes you to each clip in Color and shows the matching layer, node number, and custom node label.
+Batch track clips that already use **AI Face Refinement** in Color. The native app skips verified tracks, pauses on missing coverage, and lets you review or accept a gap. The manual worklist takes you to each eligible clip and shows its matching layer, node number, and custom label.
 
-Tested with **DaVinci Resolve Studio 21.2.1.7** in English on Apple Silicon macOS. The manual worklist runs inside Resolve and uses its bundled Lua and UI Manager. It needs no extra macOS permissions or third-party dependencies.
-
-![The manual Face Refinement Worklist after scanning three clips on V1](docs/worklist.jpg)
-
-## Batch tracking
+Tested with **DaVinci Resolve Studio 21.2.1.7** in English on Apple Silicon with macOS 27.2.1. The manual worklist runs inside Resolve and uses its bundled Lua and UI Manager. It needs no extra macOS permissions or third-party dependencies.
 
 ![Batch Face Refinement stopped safely on the Cutaways track with one clip still ready](docs/batch.jpg)
+
+## Install the native macOS app
+
+Build from source on an Apple Silicon Mac. You’ll need the Xcode command-line tools, a persistent code signing identity in Keychain, and Tesseract and FFmpeg on the app's tool path. For a standard Homebrew installation, run `brew install tesseract ffmpeg`. The app uses the Python included with Resolve Studio.
+
+From the repository root, replace the identity placeholder with your Keychain identity name or fingerprint and build to a new path.
+
+```sh
+mkdir -p "$HOME/Applications"
+FACE_REFINEMENT_SIGNING_IDENTITY='<Keychain identity name or fingerprint>' \
+  bash face-refinement/macos/build-probe.sh "$HOME/Applications/Batch Face Refinement.app"
+open "$HOME/Applications/Batch Face Refinement.app"
+```
+
+In **Advanced options**, request Accessibility and Screen Recording. Allow the app under **System Settings → Privacy & Security** and relaunch it if macOS asks. These permissions let the app observe Resolve’s Color window and send the verified tracking clicks.
+
+To update, build to a new path with the same signing identity, quit Batch Face Refinement, then replace the installed app at its existing path. To uninstall, quit the app and move its bundle to the Trash. If you also installed the manual worklist, remove it separately using the instructions below. [Signing and permission details](docs/integration.md#macos-permissions-and-signing)
+
+## Batch tracking
 
 The native app scans the selected track automatically. Choose a track, review the clips, and click **Start Batch Tracking**. The batch checks the stored track on each clip before clicking Detect. Complete tracks show as **Previously tracked**. Partial tracks pause the batch for repair and keep their existing tracking data.
 
@@ -16,11 +31,9 @@ The native app scans the selected track automatically. Choose a track, review th
 - **Retry Failed** checks eligible failures again. Start with the affected clip's Color settings if the report says it couldn't identify the node or controls.
 - **Advanced options** contains permission controls and diagnostics. The selected track is remembered. The ETA appears after at least two clips have been tracked during the run.
 
-Build the app with Xcode command-line tools and a persistent Keychain signing identity. The [signing guide](docs/integration.md#macos-permissions-and-signing) covers development builds and replacing an existing app without losing its grants. The bundle includes its Resolve scripts and uses Resolve's bundled Python, Tesseract, and FFmpeg. Grant Accessibility and Screen Recording once to the signed app.
-
 Before starting, enable **View → Viewer Overlay → Open FX Overlay**, open the Color clip graph and Effects Settings, and leave **Show Overlay** enabled on the effect. Use distinct, readable Color node labels when the effect's settings aren't already open. Keep Resolve in the foreground during tracking. Switch to the batch window to pause or stop at a safe point.
 
-Native automation currently qualifies one Color layer on Resolve Studio 21.2.1.7. It skips unsupported speed settings, frame-rate mismatches, and ambiguous nodes or tracks. Resolve's clip speed and source range checks don't describe every possible remap. Review complex retimes manually. Visibility, effect identification, and grade verification must all pass before automatic tracking starts.
+Native automation was tested with one Color layer on Resolve Studio 21.2.1.7. It skips unsupported speed settings, frame-rate mismatches, and ambiguous nodes or tracks. Review complex retimes manually. The tested forward-and-reverse batch used a local tracking glyph sample. A build without that sample uses Resolve's tracking tooltip and can pause if the tooltip can't be verified. You can finish that clip in Color or use the manual worklist. [Track the calibration issue](https://github.com/timothystewart6/davinci-resolve/issues/1).
 
 ### Repair an interrupted track
 
@@ -38,6 +51,8 @@ The repair controls move the playhead and read tracking data. Face selection and
 
 ## Install and update the manual worklist
 
+![The manual Face Refinement Worklist after scanning three clips on V1](docs/worklist.jpg)
+
 From your local copy of this repository, run `bash face-refinement/install.sh`. Open **Workspace → Scripts → Face Refinement Worklist**. Relaunch Resolve if the entry hasn't appeared.
 
 To update, run `bash face-refinement/install.sh uninstall` from the version you originally installed, then run `bash face-refinement/install.sh` from the new version. The installer preserves modified copies so you can review them before replacing them. Use the same uninstall command to remove the worklist.
@@ -54,6 +69,7 @@ To update, run `bash face-refinement/install.sh uninstall` from the version you 
 - **A different node is selected.** Click the layer and node listed by the worklist. Resolve can keep a different node active when the clip changes.
 - **The whole clip is covered.** The worklist pauses. Open the intended clip manually and confirm it in Color before continuing.
 - **Tracking state is uncertain.** Skip the clip or mark it failed. The manual worklist leaves detection, tracking, and existing-track checks with the editor.
+- **The native app stops before tracking.** Confirm that Resolve is in the foreground, the Color graph is in **Clip** mode, and the effect settings show **AI Face Refinement**. If the log reports a missing tracking tooltip, track that clip in Color and rescan to pick up the saved result.
 - **Retime, freeze frame, or group grade.** Review retimed and frozen footage manually. The worklist scans clip grades. Fractional clip ranges are skipped.
 
 ## Development
