@@ -1,0 +1,195 @@
+from contextlib import nullcontext
+from pathlib import Path
+import runpy
+import unittest
+from unittest.mock import Mock, patch
+
+batch = runpy.run_path(str(Path(__file__).resolve().parents[1] / "macos" / "run-batch.py"))
+image_probe = runpy.run_path(str(Path(__file__).resolve().parents[1] / "macos" / "locate-ui.py"))
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.snapshot = {"projectID": "project", "timelineID": "timeline", "track": 2}
+        self.clip = {"id": "clip", "node": 1, "label": "Face", "sourceFirst": 0,
+                     "sourceLast": 117, "start": 86500, "end": 86618}
+
+    def test_missing_ranges_include_clip_edges_and_interior(self):
+        clip = {"sourceFirst": 7, "sourceLast": 15}
+        gaps = batch["gaps_in_coverage"]
+        self.assertEqual(gaps([4, 9, 10, 13, 17], clip), [
+            {"first": 7, "last": 8},
+            {"first": 11, "last": 12},
+            {"first": 14, "last": 15},
+        ])
+        self.assertEqual(gaps([], clip), [{"first": 7, "last": 15}])
+        self.assertEqual(gaps(range(5, 20), clip), [])
+
+    def test_acceptance_is_scoped_to_the_exact_missing_range(self):
+        gap = {"first": 64, "last": 90}
+        other = {"first": 112, "last": 113}
+        prefix = batch["acceptance_prefix"](self.snapshot, self.clip)
+        lookup = [("gap", ["64", "90", prefix + "64:90"]),
+                  ("gap", ["112", "113", "different-clip:112:113"]),
+                  ("gap", ["111", "112", prefix + "112:113"])]
+        bridge = Mock(side_effect=[[("ok", [])], lookup, lookup])
+        review = batch["review_gaps"]
+        with patch.dict(review.__globals__, {"bridge": bridge}):
+            self.assertEqual(review(self.snapshot, self.clip, "partial", [gap, other], gap), ([other], [gap]))
+            self.assertEqual(review(self.snapshot, self.clip, "partial", [
+                {"first": 65, "last": 90},
+            ]), ([{"first": 65, "last": 90}], []))
+            with self.assertRaisesRegex(RuntimeError, "missing range changed"):
+                review(self.snapshot, self.clip, "partial", [other], gap)
+            with self.assertRaisesRegex(RuntimeError, "requires verified tracking"):
+                review(self.snapshot, self.clip, "empty", [{"first": 0, "last": 117}], gap)
+            with self.assertRaisesRegex(RuntimeError, "requires verified tracking"):
+                review(self.snapshot, self.clip, "partial", [{"first": 0, "last": 117}], gap)
+        self.assertEqual([call.args[0] for call in bridge.call_args_list],
+                         ["accept-gap", "accepted-gaps", "accepted-gaps"])
+        moved = dict(self.clip, start=86501, end=86619)
+        self.assertNotEqual(prefix, batch["acceptance_prefix"](self.snapshot, moved))
+
+    def test_batch_continues_after_verified_accepted_gap(self):
+        current = self.clip | {"state": "ready"}
+        following = {"id": "following", "state": "ready"}
+        gap = {"first": 64, "last": 90}
+        token = batch["acceptance_prefix"](self.snapshot, current) + "64:90"
+        bridge = Mock(side_effect=[
+            [("open", ["01:00:04:04"])],
+            [("gap", ["64", "90", token])],
+            [("open", ["01:00:10:00"])],
+        ])
+        report, ask = Mock(), Mock()
+        with patch.dict(batch["main"].__globals__, {
+            "bridge": bridge,
+            "export_coverage": Mock(side_effect=[("partial", [gap]), ("verified", [])]),
+            "report": report,
+            "checkpoint": Mock(),
+            "ask": ask,
+            "until": lambda deadline, check, **options: check(),
+        }):
+            batch["main"](self.snapshot | {"clips": [current, following]}, Path("."))
+        self.assertEqual([call.args[2] for call in report.call_args_list],
+                         ["processing", "trackedWithGaps", "processing", "previouslyTracked"])
+        ask.assert_called_once_with("log", message="Batch complete")
+
+    def test_incomplete_tracking_pauses_before_opening_next_clip(self):
+        current = {"id": "1", "state": "ready"}
+        following = {"id": "2", "state": "ready"}
+        missing = [{"first": 7, "last": 8}]
+        click = {"x": 10, "y": 20}
+        bridge = Mock(return_value=[("open", ["01:00:00:00"])])
+        report = Mock()
+        ask = Mock()
+
+        with patch.dict(batch["main"].__globals__, {
+            "bridge": bridge,
+            "export_coverage": Mock(side_effect=[("empty", missing), ("partial", missing)]),
+            "report": report,
+            "checkpoint": Mock(),
+            "shot": Mock(),
+            "locate": Mock(return_value={"viewer_right": 100} | click),
+            "ask": ask,
+            "until": lambda deadline, check, **options: check(),
+        }):
+            with self.assertRaises(batch["RecoveryNeeded"]):
+                batch["main"]({"track": 1, "clips": [current, following]}, Path("."))
+
+        self.assertEqual([call.args[3] for call in bridge.call_args_list], [current] * 3)
+        self.assertEqual([call.args[0] for call in ask.call_args_list], ["click", "click"])
+        self.assertEqual(report.call_args.args[2], "needsRepair")
+        self.assertEqual(report.call_args.args[4], missing)
+
+    def test_backward_recovery_verifies_new_coverage_and_leaves_remaining_gap_for_review(self):
+        gap = {"first": 64, "last": 117}
+        remaining = [{"first": 64, "last": 90}]
+        recover = Mock(return_value={"timecode": "01:00:17:09"})
+        report = Mock()
+
+        def ask(operation, **options):
+            if operation == "sample-face":
+                return {"faces": 1, "usable": True, "match": not options["reference"]}
+            return {}
+
+        def until(deadline, check, *, allow_busy_resolve=False):
+            if allow_busy_resolve:
+                with self.assertRaisesRegex(RuntimeError, "settle"):
+                    check()
+            return check()
+
+        ask, locate = Mock(side_effect=ask), Mock(return_value={"x": 10, "y": 20, "viewer_right": 100})
+        with patch.dict(batch["backtrack"].__globals__, {
+            "bridge": Mock(),
+            "recovery": recover,
+            "export_coverage": Mock(side_effect=[("partial", [gap]), ("partial", remaining), ("partial", remaining)]),
+            "export_grade": lambda *args: nullcontext(Path("sample.drx")),
+            "review_gaps": lambda snapshot, clip, state, gaps: (gaps, []),
+            "ask": ask,
+            "until": until,
+            "shot": Mock(),
+            "locate": locate,
+            "report": report,
+        }):
+            batch["backtrack"](self.snapshot, self.clip, Path("."), gap)
+        self.assertEqual([call.args[-1] for call in recover.call_args_list], [55, 59, 117, 114, 117, 117])
+        self.assertIn("track-reverse", [call.args[1] for call in locate.call_args_list])
+        self.assertEqual(report.call_args.args[2], "needsRepair")
+        self.assertEqual(report.call_args.args[4], remaining)
+        self.assertEqual([call.args[0] for call in ask.call_args_list].count("click"), 2)
+
+    def test_backward_recovery_stops_on_multiple_faces_before_posting_input(self):
+        gap = {"first": 64, "last": 117}
+        ask = Mock(return_value={"faces": 2})
+        with patch.dict(batch["backtrack"].__globals__, {
+            "bridge": Mock(),
+            "recovery": Mock(return_value={"timecode": "01:00:14:19"}),
+            "export_coverage": Mock(return_value=("partial", [gap])),
+            "export_grade": lambda *args: nullcontext(Path("sample.drx")),
+            "review_gaps": lambda snapshot, clip, state, gaps: (gaps, []),
+            "ask": ask,
+            "until": lambda deadline, check: check(),
+        }):
+            with self.assertRaisesRegex(RuntimeError, "Multiple faces"):
+                batch["backtrack"](self.snapshot, self.clip, Path("."), gap)
+        self.assertEqual([call.args[0] for call in ask.call_args_list], ["check", "check", "sample-face"])
+
+    def test_reverse_glyph_requires_a_left_pointing_triangle(self):
+        def patch_pixels(reverse):
+            values = []
+            for y in range(27):
+                for x in range(27):
+                    column = x - 8 if reverse else 18 - x
+                    bright = 0 <= column <= 10 and abs(y - 13) <= column * 0.6
+                    values.extend([157 if bright else 44] * 3)
+            return bytes(values)
+
+        check = image_probe["verify_direction_triangle"]
+        with patch.dict(check.__globals__, {"pixels": Mock(return_value=patch_pixels(True))}):
+            check(Path("panel.jpg"), 13, 13, 1, True)
+        with patch.dict(check.__globals__, {"pixels": Mock(return_value=patch_pixels(False))}):
+            with self.assertRaisesRegex(ValueError, "expected direction"):
+                check(Path("panel.jpg"), 13, 13, 1, True)
+
+    def test_both_directions_glyph_requires_two_opposed_stacked_arrows(self):
+        def arrow(center, points_right):
+            shaft = {(x, y) for x in range(4, 20) for y in range(center - 1, center + 2)}
+            head = {(x, y) for y in range(center - 4, center + 5)
+                    for x in range(14, 21 - abs(y - center))}
+            points = shaft | head
+            return points if points_right else {(26 - x, y) for x, y in points}
+
+        check = image_probe["verify_opposed_arrows"]
+        upper, lower = arrow(8, True), arrow(18, False)
+        with patch.dict(check.__globals__, {"glyph_points": Mock(return_value=upper | lower)}):
+            check(Path("panel.jpg"), 13, 13, 1)
+        with patch.dict(check.__globals__, {"glyph_points": Mock(return_value=upper.copy())}):
+            with self.assertRaisesRegex(ValueError, "two separate"):
+                check(Path("panel.jpg"), 13, 13, 1)
+        with patch.dict(check.__globals__, {"glyph_points": Mock(return_value=upper | arrow(18, True))}):
+            with self.assertRaisesRegex(ValueError, "wrong directions"):
+                check(Path("panel.jpg"), 13, 13, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
