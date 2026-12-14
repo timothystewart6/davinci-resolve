@@ -336,6 +336,7 @@ def find_reference_face(snapshot, clip, scratch, timecode, anchor):
     unconfirmed_edges = (
         "Resolve image state unverified. Expected two edges for one face box;",
         "Resolve image state unverified. Detection edges do not form one face box",
+        "Resolve image state unverified. Red detection edges appeared.",
     )
 
     for source_frame in candidates:
@@ -363,9 +364,9 @@ def find_reference_face(snapshot, clip, scratch, timecode, anchor):
             try:
                 locate(after, "face", "--before", before, *viewer)
             except RuntimeError as error:
-                # A repeated detection can leave the same box in place or
-                # redraw just part of it. Verify the complete visible box and
-                # the face in that same capture before seeking away.
+                # Resolve can redraw only part of the box or briefly show the
+                # previous frame after a seek. Check the current overlay and
+                # face directly when the image difference is inconclusive.
                 if not str(error).startswith(unconfirmed_edges):
                     raise
                 try:
@@ -393,7 +394,6 @@ def find_reference_face(snapshot, clip, scratch, timecode, anchor):
                 confirmed = until(time.monotonic() + timeout, selected_face)
             except RuntimeError as error:
                 if not isinstance(error, FaceUnconfirmed) and not str(error).startswith((*unconfirmed_edges,
-                    "Resolve image state unverified. Red detection edges appeared.",
                     "Resolve image state unverified. A red face box is also visible",
                 )):
                     raise

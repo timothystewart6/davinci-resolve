@@ -190,6 +190,8 @@ class RecoveryTests(unittest.TestCase):
         def locate(image, action, *options):
             if action == "face":
                 raise RuntimeError("Resolve image state unverified. Red detection edges appeared.")
+            if action == "face-box":
+                raise RuntimeError("Resolve image state unverified. A red face box is also visible.")
             return {"viewer_right": 100, "x": 10, "y": 20}
 
         find = batch["find_reference_face"]
@@ -198,10 +200,11 @@ class RecoveryTests(unittest.TestCase):
             "shot": Mock(return_value="capture.jpg"), "locate": locate,
             "until": lambda deadline, check: check(),
         }):
-            with self.assertRaisesRegex(batch["FaceUnconfirmed"], "Red detection"):
+            with self.assertRaisesRegex(batch["FaceUnconfirmed"], "red face box"):
                 find(self.snapshot, clip, Path("."), "01:00:01:00", 0)
         seek.assert_not_called()
         self.assertEqual([call.args[0] for call in ask.call_args_list].count("click"), 3)
+        self.assertNotIn("verify-face-box", [call.args[0] for call in ask.call_args_list])
 
     def test_persistent_face_box_requires_independent_confirmation(self):
         box = {"left": 40, "right": 80, "top": 30, "bottom": 70}
@@ -227,6 +230,9 @@ class RecoveryTests(unittest.TestCase):
                              ("01:00:01:00", "capture.jpg"))
             ask.assert_called_with("verify-face-box", path="capture.jpg", viewer_right=100, **box)
             edge_problem = "Detection edges do not form one face box"
+            self.assertEqual(find(self.snapshot, clip, Path("."), "01:00:01:00", 0),
+                             ("01:00:01:00", "capture.jpg"))
+            edge_problem = "Red detection edges appeared."
             self.assertEqual(find(self.snapshot, clip, Path("."), "01:00:01:00", 0),
                              ("01:00:01:00", "capture.jpg"))
             ask.return_value = {"verified": False}
