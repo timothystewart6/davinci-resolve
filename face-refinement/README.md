@@ -33,7 +33,7 @@ The native app scans the selected track automatically. Choose a track, review th
 
 Before starting, enable **View → Viewer Overlay → Open FX Overlay**, open the Color clip graph and Effects Settings, and leave **Show Overlay** enabled on the effect. Use distinct, readable Color node labels when the effect's settings aren't already open. Keep Resolve in the foreground during tracking. Switch to the batch window to pause or stop at a safe point.
 
-Native automation was tested with one Color layer on Resolve Studio 21.2.1.7. It skips unsupported speed settings, frame-rate mismatches, and ambiguous nodes or tracks. Review complex retimes manually. The tested forward-and-reverse batch used a local tracking glyph sample. A build without that sample uses Resolve's tracking tooltip and can pause if the tooltip can't be verified. You can finish that clip in Color or use the manual worklist. [Track the calibration issue](https://github.com/timothystewart6/davinci-resolve/issues/1).
+Native automation was tested with one Color layer on Resolve Studio 21.2.1.7. It skips unsupported speed settings, frame-rate mismatches, and ambiguous nodes or tracks. Review complex retimes manually. The app recognizes the forward-and-reverse control from the shapes in Resolve's Color panel. A fresh build needs no local calibration.
 
 ### Repair an interrupted track
 
@@ -69,7 +69,7 @@ To update, run `bash face-refinement/install.sh uninstall` from the version you 
 - **A different node is selected.** Click the layer and node listed by the worklist. Resolve can keep a different node active when the clip changes.
 - **The whole clip is covered.** The worklist pauses. Open the intended clip manually and confirm it in Color before continuing.
 - **Tracking state is uncertain.** Skip the clip or mark it failed. The manual worklist leaves detection, tracking, and existing-track checks with the editor.
-- **The native app stops before tracking.** Confirm that Resolve is in the foreground, the Color graph is in **Clip** mode, and the effect settings show **AI Face Refinement**. If the log reports a missing tracking tooltip, track that clip in Color and rescan to pick up the saved result.
+- **The native app stops before tracking.** Confirm that Resolve is in the foreground, the Color graph is in **Clip** mode, and the effect settings show **AI Face Refinement**. Make sure the full tracking-control row is visible. If the app still can't verify the controls, track the clip in Color and rescan to pick up the saved result.
 - **Retime, freeze frame, or group grade.** Review retimed and frozen footage manually. The worklist scans clip grades. Fractional clip ranges are skipped.
 
 ## Development

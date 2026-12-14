@@ -80,7 +80,7 @@ The signed native app resolves the active project and timeline by their IDs and 
 
 The duplicate timeline `Editor Batch Review` used unrelated Gaussian Blur nodes alongside Face Refinement. The UI listed four interviews on V1 and two cutaways on V2 when switching tracks. V1 processed three existing clips as **Previously tracked** and tracked a fourth, `Beauty 1`, with full source coverage from frames 5 through 42. A V2 run tracked its initial two clips independently. For the stop test, two fresh clips were appended to V2 only. The app skipped the two verified tracks and started `Stop A`. **Stop After Clip** was requested after the worker dispatched tracking. The UI reported **Stopped safely** at three of four. Fresh exports independently confirmed 41 frame records on `Stop A` and no persisted track on `Stop B`. The test ran on the duplicate, while the source timeline retained its three original clips.
 
-The Batch UI screenshot shows the stopped state. Image recognition in these tests used the local lab glyph calibration, a readable node label when selection needed to change, and Resolve's English Color interface. With no calibration, the worker requires an exact tracking tooltip before posting input. The tooltip-only path hasn't been independently qualified. A failed screen, identity, dialog, frame range, or verification check prevents blind retries or advancement to another clip.
+The Batch UI screenshot shows the stopped state. Image recognition in these earlier tests used the local lab glyph calibration, a readable node label when selection needed to change, and Resolve's English Color interface. The older uncalibrated path depended on a tooltip that wasn't consistently visible in the captured window. A failed screen, identity, dialog, frame range, or verification check prevents blind retries or advancement to another clip.
 
 ## Interrupted tracking recovery
 
@@ -119,3 +119,17 @@ The signed build 16 test used the same duplicate timeline and a fresh V3 copy of
 Trials during other desktop activity stopped before input when Resolve lost focus. The live retry completed while Resolve stayed in the foreground. Regression tests also check the rejection of multiple faces and a glyph pointing in the wrong direction.
 
 The V3 follow-up accepted source frames 64–90 and resumed the batch from the repair panel. The next clip, `Holdback`, completed on source frames 9–45. After quitting Resolve and reopening the duplicate timeline in a new process, a fresh export confirmed the 27-frame acceptance marker and both tracks. The Face Refinement data on each clip matched its export from before the restart byte for byte. On `Face Return`, the data also matched the export from before the gap was accepted. A fresh run classified the first clip as **Tracked with accepted gaps**, the next as **Previously tracked**, and completed the queue.
+
+### Fresh build without calibration
+
+The forward-and-reverse action now checks the two opposed arrows in the Face Refinement tracking row and verifies the separate left and right tracking controls on either side. It uses the same screenshot that confirmed the single green face box. The old tooltip and optional local glyph sample have been removed from the runtime and build.
+
+A fresh signed build with no calibration file processed three initially untracked V1 clips on a disposable timeline in Resolve Studio 21.2.1.7. Each clip had a different Face Refinement node label and a separate Gaussian Blur node. With Resolve in the foreground, the app processed all three from a single **Start Batch Tracking** action. The initial attempts while other desktop windows obscured Resolve stopped at the normal input guard.
+
+| Clip | Source frames, inclusive | Records after the batch | Records after a full Resolve restart |
+| --- | --- | --- | --- |
+| Soft Skin | 3–31 | 29 | 29 |
+| Interview | 4–35 | 32 | 32 |
+| Beauty Pass | 9–44 | 36 | 36 |
+
+Both sets of counts came from fresh Color DRX exports. Regression tests also reject a single arrow and two arrows pointing in the same direction.

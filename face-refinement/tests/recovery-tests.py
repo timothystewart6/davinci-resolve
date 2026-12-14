@@ -92,7 +92,7 @@ class RecoveryTests(unittest.TestCase):
             "locate": Mock(return_value={"viewer_right": 100} | click),
             "ask": ask,
             "until": lambda deadline, check, **options: check(),
-        }), patch.dict("os.environ", {"FACE_REFINEMENT_LAB_GLYPH": "test"}):
+        }):
             with self.assertRaises(batch["RecoveryNeeded"]):
                 batch["main"]({"track": 1, "clips": [current, following]}, Path("."))
 
@@ -170,6 +170,25 @@ class RecoveryTests(unittest.TestCase):
         with patch.dict(check.__globals__, {"pixels": Mock(return_value=patch_pixels(False))}):
             with self.assertRaisesRegex(ValueError, "expected direction"):
                 check(Path("panel.jpg"), 13, 13, 1, True)
+
+    def test_both_directions_glyph_requires_two_opposed_stacked_arrows(self):
+        def arrow(center, points_right):
+            shaft = {(x, y) for x in range(4, 20) for y in range(center - 1, center + 2)}
+            head = {(x, y) for y in range(center - 4, center + 5)
+                    for x in range(14, 21 - abs(y - center))}
+            points = shaft | head
+            return points if points_right else {(26 - x, y) for x, y in points}
+
+        check = image_probe["verify_opposed_arrows"]
+        upper, lower = arrow(8, True), arrow(18, False)
+        with patch.dict(check.__globals__, {"glyph_points": Mock(return_value=upper | lower)}):
+            check(Path("panel.jpg"), 13, 13, 1)
+        with patch.dict(check.__globals__, {"glyph_points": Mock(return_value=upper.copy())}):
+            with self.assertRaisesRegex(ValueError, "two separate"):
+                check(Path("panel.jpg"), 13, 13, 1)
+        with patch.dict(check.__globals__, {"glyph_points": Mock(return_value=upper | arrow(18, True))}):
+            with self.assertRaisesRegex(ValueError, "wrong directions"):
+                check(Path("panel.jpg"), 13, 13, 1)
 
 
 if __name__ == "__main__":

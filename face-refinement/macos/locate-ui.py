@@ -5,8 +5,6 @@ import csv
 from dataclasses import dataclass
 import io
 import json
-import math
-from pathlib import Path
 import re
 import subprocess
 
@@ -144,55 +142,18 @@ def detected_face(before, after, viewer_right):
     return {"top": top[0], "bottom": bottom[0], "left": top[1], "right": top[2]}
 
 
-def track_glyph(path, point, calibration):
-    """Use the local, build-specific glyph calibration on the disposable fixture."""
-    size = 19
-    radius = size // 2
-    samples = calibration["pixels"]
-    require(len(samples) == size * size and all(type(v) is int and 0 <= v <= 255 for v in samples),
-            "Invalid lab tracking-glyph calibration")
-    x, y = point
-    left, top, width, height = x - 81, y - 14, 163, 29
-    image_width, image_height = dimensions(path)
-    require(0 <= left and left + width <= image_width and 0 <= top and top + height <= image_height,
-            "Tracking controls are clipped")
-    search = run("ffmpeg", "-v", "error", "-i", str(path), "-vf",
-                 f"crop={width}:{height}:{left}:{top}:exact=1,format=gray",
-                 "-frames:v", "1", "-f", "rawvideo", "pipe:1")
-    require(len(search) == width * height, "Unexpected tracking-control image size")
-
-    def centered(values):
-        mean = sum(values) / len(values)
-        return [value - mean for value in values]
-
-    template = centered(samples)
-    energy = sum(value * value for value in template)
-    require(energy > 0, "Empty lab tracking glyph")
-    scores = []
-    for row in range(height - size + 1):
-        for col in range(width - size + 1):
-            candidate = centered([search[(row + j) * width + col + i]
-                                  for j in range(size) for i in range(size)])
-            norm = sum(value * value for value in candidate)
-            if norm:
-                score = sum(a * b for a, b in zip(template, candidate)) / math.sqrt(energy * norm)
-                scores.append((score, row, col))
-    require(bool(scores), "Tracking glyph could not be located")
-    best, row, col = max(scores)
-    next_best = max((s for s, r, c in scores if abs(r - row) > 6 or abs(c - col) > 6), default=-1)
-    require(best >= 0.88 and best - next_best >= 0.12 and abs(left + col + radius - x) <= 8,
-            "Lab tracking glyph is ambiguous or differs from calibration")
-    return {"x": left + col + radius, "y": top + row + radius}
-
-
-def verify_direction_triangle(path, x, y, scale, reverse):
+def glyph_points(path, x, y, scale):
     radius = max(9, round(13 * scale))
     width = 2 * radius + 1
     patch = pixels(path, (x - radius, y - radius, width, width))
     levels = [sum(patch[i:i + 3]) // 3 for i in range(0, len(patch), 3)]
     require(len(levels) == width * width, "Tracking-direction controls are clipped")
     background = sorted(levels)[len(levels) // 2]
-    points = [(i % width, i // width) for i, value in enumerate(levels) if value >= background + 34]
+    return {(i % width, i // width) for i, value in enumerate(levels) if value >= background + 34}
+
+
+def verify_direction_triangle(path, x, y, scale, reverse):
+    points = glyph_points(path, x, y, scale)
     require(bool(points), "Tracking-direction triangle is missing")
     left, right = min(p[0] for p in points), max(p[0] for p in points)
     top, bottom = min(p[1] for p in points), max(p[1] for p in points)
@@ -212,15 +173,54 @@ def verify_direction_triangle(path, x, y, scale, reverse):
             "Tracking-direction glyph does not point in the expected direction")
 
 
+def verify_opposed_arrows(path, x, y, scale):
+    """Check for two stacked horizontal arrows with opposed arrowheads."""
+    unseen = glyph_points(path, x, y, scale)
+    arrows = []
+    while unseen:
+        pending = [unseen.pop()]
+        group = []
+        while pending:
+            col, row = pending.pop()
+            group.append((col, row))
+            nearby = {(col + dx, row + dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1)} & unseen
+            pending.extend(nearby)
+            unseen.difference_update(nearby)
+        if len(group) >= 5 * scale * scale:
+            arrows.append(group)
+
+    require(len(arrows) == 2, "Expected two separate forward-and-reverse arrows")
+    upper, lower = sorted(arrows, key=lambda group: min(row for _, row in group))
+    require(max(row for _, row in upper) - min(row for _, row in lower) <= scale,
+            "Forward-and-reverse arrows are not stacked vertically")
+    for group, direction in ((upper, 1), (lower, -1)):
+        left, right = min(col for col, _ in group), max(col for col, _ in group)
+        top, bottom = min(row for _, row in group), max(row for _, row in group)
+        require(11 * scale <= right - left <= 23 * scale and 5 * scale <= bottom - top <= 11 * scale,
+                "Forward-and-reverse arrow has unexpected dimensions")
+
+        # The shaft spans the width at mid-height. The outer rows sit at
+        # the arrowhead on the appropriate side of that shaft.
+        rows = defaultdict(list)
+        for col, row in group:
+            rows[row].append(col)
+        shaft = max(rows.values(), key=lambda row: max(row) - min(row))
+        require(max(shaft) - min(shaft) >= 0.8 * (right - left),
+                "Forward-and-reverse arrow has no full-width shaft")
+        head = rows[top] + rows[bottom]
+        head_offset = sum(head) / len(head) - (left + right) / 2
+        require(direction * head_offset >= 0.075 * (right - left),
+                "Forward-and-reverse arrows point in the wrong directions")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image")
-    parser.add_argument("action", choices=("clip-mode", "node", "node-thumbnail", "detect", "face", "track-candidate", "track-glyph",
-                                           "tooltip", "track-reverse"))
+    parser.add_argument("action", choices=("clip-mode", "node", "node-thumbnail", "detect", "face",
+                                           "track-both", "track-reverse"))
     parser.add_argument("--label")
     parser.add_argument("--before")
     parser.add_argument("--viewer-right", type=int)
-    parser.add_argument("--calibration", type=Path)
     args = parser.parse_args()
     try:
         if args.action == "clip-mode":
@@ -236,9 +236,6 @@ def main():
             x, _ = box.center
             inset = 3 if args.action == "node-thumbnail" else 6
             result = {"x": x, "y": box.top + inset * box.height, "viewer_right": x}
-        elif args.action == "tooltip":
-            one(ocr(args.image), lambda label: label == "track forward then reverse", "tracking tooltip")
-            result = {"verified": True}
         else:
             header = one(ocr(args.image),
                          lambda label: re.fullmatch(r"a[il]facerefinement", label.replace(" ", "")),
@@ -257,19 +254,19 @@ def main():
                          "Detect Faces In Frame control")
             one(controls, lambda label: label.endswith("show overlay"), "Show Overlay control")
             x, y = detect.center
-            if args.action in ("track-candidate", "track-glyph"):
-                x += int(header.height * 0.6)
-                y += int(header.height * 2.7)
-            if args.action == "track-reverse":
+            if args.action in ("track-both", "track-reverse"):
                 label_width = detect.right - detect.left
+                scale = label_width / 121
                 y += int(header.height * 2.7)
-                verify_direction_triangle(args.image, x + round(label_width * 0.65), y, label_width / 121, False)
-                x -= round(label_width * 0.85)
-                verify_direction_triangle(args.image, x, y, label_width / 121, True)
-            if args.action == "track-glyph":
-                require(args.calibration is not None, "A local tracking-glyph calibration is required")
-            result = (track_glyph(args.image, (x, y), json.loads(args.calibration.read_text()))
-                      if args.action == "track-glyph" else {"x": x, "y": y})
+                reverse_x = x - round(label_width * 0.85)
+                verify_direction_triangle(args.image, reverse_x, y, scale, True)
+                verify_direction_triangle(args.image, x + round(label_width * 0.65), y, scale, False)
+                if args.action == "track-reverse":
+                    x = reverse_x
+                else:
+                    x += round(label_width * 0.05)
+                    verify_opposed_arrows(args.image, x, y, scale)
+            result = {"x": x, "y": y}
         print(json.dumps(result))
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Resolve image state unverified. {error}\n")

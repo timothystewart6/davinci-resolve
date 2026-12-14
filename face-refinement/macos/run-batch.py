@@ -294,7 +294,6 @@ def backtrack(snapshot, clip, scratch, gap):
 
 
 def main(snapshot, scratch):
-    glyph = os.environ.get("FACE_REFINEMENT_LAB_GLYPH")
     track = snapshot["track"]
     for clip in snapshot["clips"]:
         if clip["state"] != "ready":
@@ -329,27 +328,25 @@ def main(snapshot, scratch):
             except RuntimeError:
                 if not clip["label"].strip():
                     raise RuntimeError(f"Select Color node {clip['node']:02d} or give it a distinct visible label") from None
-                target = locate(first, "node", "--label", clip["label"])
+                target = locate(first, "node-thumbnail", "--label", clip["label"])
                 guard()
                 ask("click", x=target["x"], y=target["y"])
                 first = shot()
                 locate(first, "clip-mode")
                 detect = locate(first, "detect")
-            track_button = (locate(first, "track-glyph", "--calibration", glyph) if glyph
-                            else locate(first, "track-candidate"))
+            def selected_face():
+                after = shot()
+                locate(after, "face", "--before", first, "--viewer-right", str(mode["viewer_right"]))
+                return after
+
             guard()
             ask("click", **detect)
             try:
-                until(time.monotonic() + 20, lambda: locate(
-                    shot(), "face", "--before", first, "--viewer-right", str(mode["viewer_right"])
-                ))
+                confirmed = until(time.monotonic() + 20, selected_face)
             except RuntimeError as error:
                 pause_for_repair(scratch, clip, f"Could not confirm one face. {error}", gaps)
             checkpoint()
-            if not glyph:
-                guard()
-                ask("hover", **track_button)
-                until(time.monotonic() + 10, lambda: locate(shot(), "tooltip"))
+            track_button = locate(confirmed, "track-both")
             guard()
             ask("click", **track_button)
             report(scratch, clip, "processing", "Tracking · waiting for full frame coverage")

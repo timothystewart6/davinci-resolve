@@ -110,7 +110,6 @@ def until(deadline, check, *, allow_busy_resolve=False):
 
 def main(scratch):
     sources = {}
-    glyph = os.environ.get("FACE_REFINEMENT_LAB_GLYPH")
     for clip in range(1, 4):
         ask("check")
         timecode, node, first, last = bridge("open", clip, scratch)
@@ -119,22 +118,21 @@ def main(scratch):
         verify(still_when_ready(scratch, "before", clip), node)
 
         label = f"Skin {clip}"
-        target = until(time.monotonic() + 12, lambda: locate(shot(), "node", "--label", label))
+        target = until(time.monotonic() + 12, lambda: locate(shot(), "node-thumbnail", "--label", label))
         bridge("guard", clip, scratch, timecode=timecode)
         ask("click", x=target["x"], y=target["y"])
         before = shot()
         detect = locate(before, "detect")
-        track = (locate(before, "track-glyph", "--calibration", glyph) if glyph
-                 else locate(before, "track-candidate"))
         bridge("guard", clip, scratch, timecode=timecode)
         ask("click", **detect)
-        until(time.monotonic() + 20, lambda: locate(
-            shot(), "face", "--before", before, "--viewer-right", str(target["viewer_right"])
-        ))
-        bridge("guard", clip, scratch, timecode=timecode)
-        if not glyph:
-            ask("hover", **track)
-            until(time.monotonic() + 10, lambda: locate(shot(), "tooltip"))
+
+        def selected_face():
+            after = shot()
+            locate(after, "face", "--before", before, "--viewer-right", str(target["viewer_right"]))
+            return after
+
+        confirmed = until(time.monotonic() + 20, selected_face)
+        track = locate(confirmed, "track-both")
         bridge("guard", clip, scratch, timecode=timecode)
         ask("click", **track)
         log(f"Clip {clip} of 3 · waiting for complete track coverage")

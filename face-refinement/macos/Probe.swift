@@ -160,9 +160,6 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
     }
     var env = ProcessInfo.processInfo.environment
     env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-    if let glyph = Bundle.main.url(forResource: "TrackGlyph", withExtension: "json") {
-        env["FACE_REFINEMENT_LAB_GLYPH"] = glyph.path
-    }
     process.environment = env
     process.standardInput = input
     process.standardOutput = output
@@ -256,7 +253,7 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
                     capturedWindow = window.windowID
                     pixelSize = CGSize(width: image.width, height: image.height)
                     response["path"] = path.path
-                case "click", "hover":
+                case "click":
                     for _ in 0..<4 where NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
                         try await Task.sleep(for: .milliseconds(100))
                     }
@@ -286,8 +283,7 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
                     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
                         throw LabError("Resolve lost focus while checking the input target")
                     }
-                    let types: [CGEventType] = operation == "hover" ? [.mouseMoved] : [.leftMouseDown, .leftMouseUp]
-                    for type in types {
+                    for type: CGEventType in [.leftMouseDown, .leftMouseUp] {
                         guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point,
                                                   mouseButton: .left) else { throw LabError("Cannot create input event") }
                         event.post(tap: .cghidEventTap)

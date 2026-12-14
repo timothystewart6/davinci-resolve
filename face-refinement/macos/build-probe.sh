@@ -39,14 +39,11 @@ PLIST
 /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $build_number" "$app/Contents/Info.plist"
 engine="$app/Contents/Resources/Engine"
 mkdir -p "$engine/macos"
+cp "$source_dir/../../LICENSE" "$app/Contents/Resources/"
 cp "$source_dir/../Face Refinement Worklist.lua" "$engine/"
 for file in batch-bridge.lua locate-ui.py run-batch.py run_lab.py verify-track.py; do
     cp "$source_dir/$file" "$engine/macos/"
 done
-if [ -n "${FACE_REFINEMENT_LAB_GLYPH:-}" ]; then
-    mkdir -p "$app/Contents/Resources"
-    cp "$FACE_REFINEMENT_LAB_GLYPH" "$app/Contents/Resources/TrackGlyph.json"
-fi
 swiftc -parse-as-library -target "$(uname -m)-apple-macos14.0" \
     "$source_dir/Probe.swift" "$source_dir/BatchView.swift" -o "$app/Contents/MacOS/FaceRefinementProbe"
 codesign --sign "$identity" "$app"
