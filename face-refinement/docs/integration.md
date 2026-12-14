@@ -159,3 +159,7 @@ A bounded seven-clip run on Resolve Studio 21.2.1.7 exercised consecutive V4 cli
 Fresh DRX exports showed two fully tracked clips with 273 and 245 records, four clips still untracked after ambiguous face detections, and a partial clip with 127 of 383 records. The ambiguous clips were deferred manually within the bounded test. The final clip had a guard call return without a reply. The next run recognized the partial track and preserved it. An independent read-only pass successfully opened and exported the eight clips in order.
 
 The packaged fix keeps Color open across seeks, waits briefly for a missing project window to return, and retries a read-only guard that returns no reply. It stops on an explicit clip or timecode mismatch. Regression tests cover both the missing-reply retry and explicit errors reported by the Color worklist.
+
+The Detect retry keeps the initial screenshot as the comparison baseline for up to three clicks at the same playhead position. It locates the control again and verifies the same clip and timecode before each retry. A mocked ambiguous result confirms the retry limit and verifies that the engine stays on the same frame until it exhausts those attempts.
+
+A bounded follow-up on Resolve Studio 21.2.1.7 processed two clips that had previously stopped on face ambiguity. Both had no stored tracking before the run. New exports showed 231 of 231 and 41 of 41 tracked frames. Both passed detection on the first attempt in that run, so live recovery after a failed Detect click remains unobserved.

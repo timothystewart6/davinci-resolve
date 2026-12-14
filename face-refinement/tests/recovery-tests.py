@@ -103,15 +103,13 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(report.call_args.args[2], "needsRepair")
         self.assertEqual(report.call_args.args[4], missing)
 
-    def test_reference_face_retries_inside_the_same_clip(self):
+    def test_detect_retries_same_frame_before_seeking_an_alternate(self):
         clip = self.clip | {"label": "Face"}
         ask = Mock()
         bridge = Mock()
         seek = Mock(return_value={"timecode": "01:00:02:00"})
-        observations = iter((
-            RuntimeError("Resolve image state unverified. Expected two edges for one face box; found 0"),
-            {"top": 10, "bottom": 30, "left": 40, "right": 60},
-        ))
+        absent = RuntimeError("Resolve image state unverified. Expected two edges for one face box; found 0")
+        confirmed = {"top": 10, "bottom": 30, "left": 40, "right": 60}
 
         def locate(image, action, *options):
             if action == "face":
@@ -127,12 +125,42 @@ class RecoveryTests(unittest.TestCase):
             "shot": Mock(return_value="capture.jpg"), "locate": locate,
             "until": lambda deadline, check: check(),
         }):
+            observations = iter((absent, confirmed))
+            self.assertEqual(find(self.snapshot, clip, Path("."), "01:00:01:00"),
+                             ("01:00:01:00", "capture.jpg"))
+            seek.assert_not_called()
+            self.assertEqual([call.args[0] for call in ask.call_args_list], ["click", "log", "click"])
+            self.assertEqual([call.kwargs["timecode"] for call in bridge.call_args_list], ["01:00:01:00"] * 2)
+
+            ask.reset_mock()
+            bridge.reset_mock()
+            observations = iter((absent, absent, absent, confirmed))
             self.assertEqual(find(self.snapshot, clip, Path("."), "01:00:01:00"),
                              ("01:00:02:00", "capture.jpg"))
         seek.assert_called_once_with(self.snapshot, clip, Path("."), "seek", 29)
         self.assertEqual([call.kwargs["timecode"] for call in bridge.call_args_list],
-                         ["01:00:01:00", "01:00:02:00"])
-        self.assertEqual([call.args[0] for call in ask.call_args_list], ["click", "log", "click"])
+                         ["01:00:01:00"] * 3 + ["01:00:02:00"])
+        self.assertEqual([call.args[0] for call in ask.call_args_list], ["click", "log", "click", "log", "click", "log", "click"])
+
+    def test_repeated_ambiguous_detection_is_limited_on_a_short_clip(self):
+        clip = self.clip | {"sourceLast": 4}
+        ask, seek = Mock(), Mock()
+
+        def locate(image, action, *options):
+            if action == "face":
+                raise RuntimeError("Resolve image state unverified. Red detection edges appeared.")
+            return {"viewer_right": 100, "x": 10, "y": 20}
+
+        find = batch["find_reference_face"]
+        with patch.dict(find.__globals__, {
+            "ask": ask, "bridge": Mock(), "checkpoint": Mock(), "recovery": seek,
+            "shot": Mock(return_value="capture.jpg"), "locate": locate,
+            "until": lambda deadline, check: check(),
+        }):
+            with self.assertRaisesRegex(batch["FaceUnconfirmed"], "Red detection"):
+                find(self.snapshot, clip, Path("."), "01:00:01:00")
+        seek.assert_not_called()
+        self.assertEqual([call.args[0] for call in ask.call_args_list].count("click"), 3)
 
     def test_focus_loss_reopens_same_clip_and_refreshes_tracking_target(self):
         prepare = batch["start_clip_tracking"]

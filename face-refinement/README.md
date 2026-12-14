@@ -62,7 +62,7 @@ Native automation was tested with one Color layer on Resolve Studio 21.2.1.7. It
 
 ### Repair an interrupted track
 
-If Resolve loses the face and leaves missing frames, the app pauses on **Needs repair** after the tracking verification window, which can take up to about three minutes. A face the app can't confirm also pauses the queue.
+If Resolve loses the face and leaves missing frames, the app pauses on **Needs repair** after the tracking verification window, which can take up to about three minutes. On a new clip, the app can try Detect up to three times on the same reference frame before trying an alternate frame. It pauses if it still can't confirm one face.
 
 1. Wait for Resolve to stop tracking. In Color, select the Face Refinement node listed in the repair panel.
 2. Pick a missing source range. **Go to Gap** jumps to its first frame. **Step Back** and **Step Forward** move one frame at a time from the current Color playhead. Use **Before Gap** or **After Gap** to reach the frame on either side, or move the playhead in Color to a later frame where the intended face is clearly visible.

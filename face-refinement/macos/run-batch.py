@@ -343,21 +343,26 @@ def find_reference_face(snapshot, clip, scratch, timecode):
             locate(after, "face", "--before", before, "--viewer-right", str(mode["viewer_right"]))
             return after
 
-        bridge("guard", track, snapshot, clip, timecode=timecode)
-        ask("click", **detect)
-        try:
-            timeout = 20 if source_frame is None else 8
-            confirmed = until(time.monotonic() + timeout, selected_face)
-        except RuntimeError as error:
-            if not str(error).startswith((
-                "Resolve image state unverified. Expected two edges for one face box;",
-                "Resolve image state unverified. Red detection edges appeared.",
-                "Resolve image state unverified. Detection edges do not form one face box",
-            )):
-                raise
-            problem = str(error)
-        else:
-            return timecode, confirmed
+        for attempt in range(3):
+            checkpoint()
+            if attempt:
+                ask("log", message=f"Retrying Detect Faces on the same frame ({attempt + 1}/3)")
+                detect = locate(shot(), "detect")
+            bridge("guard", track, snapshot, clip, timecode=timecode)
+            ask("click", **detect)
+            try:
+                timeout = 7 if source_frame is None else 5
+                confirmed = until(time.monotonic() + timeout, selected_face)
+            except RuntimeError as error:
+                if not str(error).startswith((
+                    "Resolve image state unverified. Expected two edges for one face box;",
+                    "Resolve image state unverified. Red detection edges appeared.",
+                    "Resolve image state unverified. Detection edges do not form one face box",
+                )):
+                    raise
+                problem = str(error)
+            else:
+                return timecode, confirmed
     raise FaceUnconfirmed(problem)
 
 
