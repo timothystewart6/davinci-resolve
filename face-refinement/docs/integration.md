@@ -1,0 +1,61 @@
+# Integration notes
+
+Tested locally on an Apple Silicon Mac with Resolve Studio **21.2.1.7**. The installed documentation is under `Developer/Scripting/README.md` and `DaVinciResolveScript.pyi` in Resolve's application support directory.
+
+- In a disposable 24 fps timeline, the two V1 clips occupied timeline frame ranges `[86400,86441)` and `[86441,86488)`. The Lua script skipped the first clip, which initially had no effect, and opened the second at `01:00:02:16`. `GetCurrentVideoItem():GetUniqueId()` matched the candidate. The live API returned a `__flags` key in list tables, so the script walks their numeric entries.
+- `TimelineItem:GetNodeGraph(layer)` and `Graph:GetToolsInNode(index)` exposed the applied effect as `OFX: Face Refinement`. The Color graph API inspected in this build exposes neither selection of the active node nor Face Refinement push buttons, face count, per-frame coverage, or completion. The Accessibility tree showed the Effects Settings tab but omitted the visible Detect and tracking controls. The Fusion tool registry also lacked Face Refinement.
+- The Color UI detected one face at `01:00:02:16`. Clicking **Track Forward then Reverse** changed the overlay from a detection rectangle to tracked facial landmarks. After saving, closing, reopening the test project, and switching clips, the landmarks were visible on the first and last frames of the tracked clip at `01:00:01:17` and `01:00:03:15`.
+- Exported Color still grades for the same clip had a 419-byte first DRX body after detection, 12,743 bytes after tracking, and 12,767 bytes after reopening. This is an observation about one test clip. The payload changed across the reopen and still exports include other grade data, so the worklist doesn't use payload size or equality as a tracking test.
+- Launched the installed Lua window through Workspace → Scripts and verified track scanning, counts, midpoint navigation, and operator confirmation. After adding a Face Refinement node to the first lab clip, both V1 candidates opened sequentially at `01:00:00:20` and `01:00:02:16`. A later test with a V2 clip over the second midpoint confirmed that the inventories stayed separate and activation stopped at the overlap. The live API could still report V1 as the current item at that midpoint, so the script checks for higher-track coverage independently.
+- Tested a two-node clip with Face Refinement on node 01 labeled `Skin Pass` and Gaussian Blur on node 02 labeled `Face Refinement`. With node 02 selected, switched clips and returned through the installed worklist. It reported layer 1, node 01, `Skin Pass` while Color's Settings panel still showed Gaussian Blur. This reproduces the need to click the reported node. The local Color menu offered Previous and Next Node, which are relative to the current selection. Lua has no verified way to read that selection or jump to a node by index.
+
+The worklist release uses operator confirmation for tracking. The later experiment below evaluates independent dispatch and persisted verification.
+
+
+## macOS fallback experiment
+
+On Resolve Studio 21.2.1.7 with macOS 27.2.1, the disposable mixed-grade clip used Face Refinement on node 01 labeled `Skin Pass` and Gaussian Blur on node 02 labeled `Face Refinement`. After using the native Color menu to select node 02, the experiment used macOS desktop automation to capture the Resolve window. Tesseract located the unique `Skin Pass` label, and a click below its text bounds selected node 01. A cropped, enlarged Effects Settings image produced an exact OCR match for `Detect Faces In Frame` next to the Face Refinement header. Clicking that match produced one green face box. The Track Forward then Reverse icon was identified visually and clicked once.
+
+The disposable clip appeared on the timeline at `[86400, 86441)` after trimming its source. Its Color still export before Detect contained no serialized detections. After Track, the Face Refinement node's `detectionsSerialized` parameter contained 41 distinct landmark records at source frames 3 through 43 inclusive. The same coverage survived saving, closing, and reopening the project. The Gaussian Blur node was excluded by the effect identifier. This qualifies one tracked clip through the development interface. It doesn't qualify independent UI driving, automated face-count checks, or three-clip unattended execution.
+
+### Read-only check of an exported grade
+
+In Resolve Studio 21.2.1.7, grab a Color still for the disposable clip and export it as DRX. Run `macos/verify-track.py` using Resolve's bundled Python or Python 3.14 or later. It reads the exact build's encoded per-node tracking data. It rejects an incorrect node, multiple Face Refinement effects, malformed records, or incomplete requested coverage. Supply an inclusive range of source frames.
+
+```sh
+python3 macos/verify-track.py before.drx --node 1 --untracked
+python3 macos/verify-track.py after.drx --node 1 --source-range 3 43
+python3 macos/verify-track.py reopened.drx --node 1 --source-range 3 43
+```
+
+The verifier reads the file without changing the project. The gallery exports used to obtain the files were made only in the disposable project. Unknown Resolve builds and unknown serialized formats fail closed.
+
+### macOS permissions
+
+Build a development probe with `bash macos/build-probe.sh /absolute/path/Face\ Refinement\ Probe.app` from this directory. Open the app, request Accessibility and Screen Recording, and authorize only the probe in macOS System Settings. Accessibility inspection uses `AXUIElement` to look for actionable controls. Window capture uses ScreenCaptureKit for Resolve's window only. **Inspect Resolve** is read-only and reported 2,000 Accessibility elements, zero actionable Detect or Track buttons, and a 3840 × 2160 Resolve window capture after granting both permissions. **Run disposable batch** is a separate development action. It requires the three-clip fixture, Tesseract and FFmpeg on the helper's PATH, and the bundled Resolve Python. It issues controlled mouse events in Resolve and keeps its exported stills and captures in private temporary storage for the duration of the run. The ad hoc signed build has a different code signature after recompilation, so macOS can require renewed grants. The manual worklist is independent of the probe.
+
+### Three-clip qualification fixture
+
+In the disposable project, create a timeline named `Unattended Batch Lab` with three short V1 items at the source frame rate. Apply the clean test grade containing only Face Refinement on node 01 and an unrelated Gaussian Blur on node 02. Give the first nodes visible labels `Skin 1`, `Skin 2`, and `Skin 3`. These short labels fit at the default Color graph zoom. The image recognizer refuses unreadable or ambiguous labels. The lab fixture used source ranges 3–31, 4–35, and 9–44 inclusive at 24 fps. Baseline DRX exports verified no persisted track on any of the three clip nodes. In the imported grades, Resolve assigned internal node IDs 3 and 4 while retaining Color indices 1 and 2. The verifier checks the Color index.
+
+### Three-clip results
+
+In one uninterrupted development-driver run, the disposable clips were processed in V1 order. The driver computed click targets using the Resolve screenshots, confirmed the effect header and Detect label, required one new face box, matched the two-arrow tracking glyph against an observed private reference, and checked the full clip grade before advancing. No manual interaction occurred between the three clips. After saving, closing, and reopening the project, a fresh export per clip verified the results again.
+
+| Clip | Source frames, inclusive | Verified before advancing | Verified after reopen |
+| --- | --- | --- | --- |
+| 1 | 3–31 | 29 | 29 |
+| 2 | 4–35 | 32 | 32 |
+| 3 | 9–44 | 36 | 36 |
+
+Earlier attempts stopped before tracking when Resolve had the Qualifier viewer overlay active and when OCR and detection edge segmentation were uncertain. The final development run used **View → Viewer Overlay → Open FX Overlay** and the effect's **Show Overlay** setting. The detector also rejects a frame without a new box and the wrong Effects Settings panel.
+
+The standalone Swift runner is still unqualified. It uses a tooltip check before the Track click, whereas the development driver verified the glyph. macOS Privacy & Security displayed an enabled permission entry for the probe. The system access log showed that both grants still matched the original inspection build's ad hoc signing requirement and rejected the rebuilt runner. The initial signed inspection build successfully captured the Resolve window. Neither permission was bypassed. The native runner did not dispatch tracking. A stable development-signing identity or effective authorization for this exact runner binary would let the standalone test proceed.
+
+### Reference frame selection
+
+The development worklist merges cover from all enabled higher tracks and picks the nearest uncovered whole frame to the midpoint. It still verifies Resolve's current item after seeking. In the two-track lab, it navigated to `01:00:03:02` when V2 covered the second V1 clip's midpoint. Fully covered clips are rejected, and fractional boundaries on higher clips are rounded outward.
+
+### Interface direction
+
+The supplied concept already covers the intended track picker, clip list, progress view, advanced disclosure, and batch controls. Fusion UI Manager is sufficient for the compact, dependency-free manual worklist. A standalone SwiftUI interface can own the macOS permission identity and run a worker alongside Resolve. The Lua discovery and navigation remain separate from the interface. Add batch controls once the worker can report verified outcomes and safely stop between clips.

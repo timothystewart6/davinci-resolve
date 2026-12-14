@@ -35,11 +35,11 @@ failed.GetNodeGraph = function() return nil end
 
 local active = one
 local lastTimecode
-local overlapping
+local overlapping = {}
 local timeline = {
     GetItemListInTrack = function(_, kind, track)
         assert(kind == 'video')
-        if track == 3 then return {overlapping, __flags = 1} end
+        if track == 3 then return overlapping end
         assert(track == 2)
         return {failed, multi, disabled, one, subframe, noEffect, __flags = 1}
     end,
@@ -73,10 +73,14 @@ labels[2] = 'Beauty'
 local timecode, node = worklist.openClip(app, timeline, 2, 1, rows[2])
 assert(timecode == '01:00:01:05' and node.index == 2 and node.label == 'Beauty')
 
-overlapping = item('g', 'Above', 26, 40, {}, {}, 3)
+overlapping = {item('g', 'Above', 26, 40, {}, {}, 3)}
+assert(worklist.openClip(app, timeline, 2, 1, rows[2]) == '01:00:01:01')
+overlapping = {item('h', 'Above', 25, 28, {}, {}, 3), item('i', 'Above', 27.5, 33.2, {}, {}, 3)}
 local ok, reason = pcall(worklist.openClip, app, timeline, 2, 1, rows[2])
-assert(not ok and reason:find('V3 overlaps', 1, true))
-overlapping = nil
+assert(not ok and reason:find('cover the entire clip', 1, true))
+overlapping = {item('j', 'Above', 28, 31, {}, {}, 3)}
+assert(worklist.openClip(app, timeline, 2, 1, rows[2]) == '01:00:01:03')
+overlapping = {}
 active = noEffect
 ok, reason = pcall(worklist.openClip, app, timeline, 2, 1, rows[2])
 assert(not ok and reason:find('different clip', 1, true))

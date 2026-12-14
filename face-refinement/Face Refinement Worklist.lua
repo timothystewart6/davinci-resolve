@@ -101,6 +101,36 @@ function worklist.timecode(timeline, frame)
         math.floor(seconds / 3600), math.floor(seconds / 60) % 60, seconds % 60, separator, count % fps)
 end
 
+function worklist.referenceFrame(timeline, track, first, last)
+    local midpoint = first + math.floor((last - first - 1) / 2)
+    local covered = {}
+    for higher = track + 1, timeline:GetTrackCount('video') do
+        if timeline:GetIsTrackEnabled('video', higher) then
+            local items = assert(timeline:GetItemListInTrack('video', higher), 'Cannot inspect higher track')
+            for _, other in ipairs(items) do
+                local start = math.max(first, math.floor(other:GetStart(true)))
+                local finish = math.min(last, math.ceil(other:GetEnd(true)))
+                if start < finish then covered[#covered + 1] = {start, finish} end
+            end
+        end
+    end
+    table.sort(covered, function(a, b) return a[1] < b[1] end)
+    local cursor, best = first, nil
+    local function consider(limit)
+        if cursor >= limit then return end
+        local candidate = math.max(cursor, math.min(midpoint, limit - 1))
+        if not best or math.abs(candidate - midpoint) < math.abs(best - midpoint) then
+            best = candidate
+        end
+    end
+    for _, range in ipairs(covered) do
+        consider(range[1])
+        cursor = math.max(cursor, range[2])
+    end
+    consider(last)
+    return assert(best, 'Higher video tracks cover the entire clip. Open the intended clip manually.')
+end
+
 function worklist.openClip(resolveApp, timeline, track, layers, row)
     assert(timeline:GetIsTrackEnabled('video', track), 'Selected video track is disabled')
     local items = assert(timeline:GetItemsByUniqueIds({row.id}), 'Cannot look up clip')
@@ -111,23 +141,14 @@ function worklist.openClip(resolveApp, timeline, track, layers, row)
     local nodes = worklist.findNodes(item, layers)
     assert(#nodes == 1 and nodes[1].enabled and nodes[1].layer == row.node.layer
         and nodes[1].index == row.node.index, 'Face Refinement node changed')
-    local midpoint = row.first + math.floor((row.last - row.first - 1) / 2)
-    for higher = track + 1, timeline:GetTrackCount('video') do
-        if timeline:GetIsTrackEnabled('video', higher) then
-            local otherItems = assert(timeline:GetItemListInTrack('video', higher), 'Cannot inspect higher track')
-            for _, other in ipairs(otherItems) do
-                assert(midpoint < other:GetStart(true) or midpoint >= other:GetEnd(true),
-                    'V' .. higher .. ' overlaps the midpoint. Open the intended clip manually.')
-            end
-        end
-    end
-    local timecode = worklist.timecode(timeline, midpoint)
+    local reference = worklist.referenceFrame(timeline, track, row.first, row.last)
+    local timecode = worklist.timecode(timeline, reference)
     assert(resolveApp:OpenPage('color') and resolveApp:GetCurrentPage() == 'color', 'Cannot open Color')
     assert(timeline:SetCurrentTimecode(timecode) and timeline:GetCurrentTimecode() == timecode,
-        'Cannot verify the midpoint timecode')
+        'Cannot verify the reference timecode')
     local active = timeline:GetCurrentVideoItem()
     assert(active and active:GetUniqueId() == row.id,
-        'Resolve activated a different clip at the midpoint. Check overlapping tracks or transitions.')
+        'Resolve activated a different clip at the reference frame. Check clip selection or transitions.')
     return timecode, nodes[1]
 end
 

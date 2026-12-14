@@ -1,0 +1,191 @@
+"""Resolve Color window image probes for the macOS development driver."""
+import argparse
+from collections import defaultdict
+import csv
+from dataclasses import dataclass
+import io
+import json
+import re
+import subprocess
+
+
+@dataclass(frozen=True)
+class Box:
+    left: int
+    top: int
+    right: int
+    bottom: int
+
+    @property
+    def height(self):
+        return self.bottom - self.top
+
+    @property
+    def center(self):
+        return (self.left + self.right) // 2, (self.top + self.bottom) // 2
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def run(*args, input=None):
+    return subprocess.run(args, input=input, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, check=True, timeout=15).stdout
+
+
+def words(text):
+    return " ".join(re.findall(r"[\w]+", text.lower()))
+
+
+def ocr(path, crop=None, page_mode="11"):
+    command = ["tesseract", str(path), "stdout", "--psm", page_mode, "tsv"]
+    if crop:
+        x, y, width, height = crop
+        scale = 3
+        enlarged = run("ffmpeg", "-v", "error", "-i", str(path), "-vf",
+                       f"crop={width}:{height}:{x}:{y},scale=iw*{scale}:ih*{scale},format=gray",
+                       "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1")
+        command[1] = "stdin"
+        table = run(*command, input=enlarged)
+    else:
+        x, y, scale = 0, 0, 1
+        table = run(*command)
+    lines = defaultdict(list)
+    for row in csv.DictReader(io.StringIO(table.decode()), delimiter="\t"):
+        if row["level"] == "5":
+            lines[row["block_num"], row["par_num"], row["line_num"]].append(row)
+    for line in lines.values():
+        left = min(int(row["left"]) for row in line)
+        top = min(int(row["top"]) for row in line)
+        right = max(int(row["left"]) + int(row["width"]) for row in line)
+        bottom = max(int(row["top"]) + int(row["height"]) for row in line)
+        yield words(" ".join(row["text"] for row in line)), Box(
+            x + left // scale, y + top // scale, x + right // scale, y + bottom // scale
+        )
+
+
+def one(lines, predicate, description):
+    matches = [box for label, box in lines if predicate(label)]
+    require(len(matches) == 1, f"Expected one {description}; found {len(matches)}")
+    return matches[0]
+
+
+def dimensions(path):
+    result = run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                 "stream=width,height", "-of", "csv=p=0:s=x", str(path))
+    return tuple(map(int, result.decode().strip().split("x")))
+
+
+def pixels(path, crop):
+    x, y, width, height = crop
+    return run("ffmpeg", "-v", "error", "-i", str(path), "-vf", f"crop={width}:{height}:{x}:{y}:exact=1",
+               "-pix_fmt", "rgb24", "-frames:v", "1", "-f", "rawvideo", "pipe:1")
+
+
+def detected_face(before, after, viewer_right):
+    """Check for a single new saturated green box and no new red detection box."""
+    width, height = dimensions(before)
+    require(dimensions(after) == (width, height), "Resolve window size changed during Detect")
+    require(200 < viewer_right < width, "Invalid viewer limit")
+    crop = (0, 0, viewer_right, height * 7 // 10)
+    width, height = crop[2:]
+    old, new = pixels(before, crop), pixels(after, crop)
+    require(len(old) == len(new) == 3 * width * height, "Unexpected viewer image size")
+    bars = {0: [], 1: []}
+    for y in range(height):
+        row = 3 * y * width
+        for color, other in ((1, 0), (0, 1)):
+            start = None
+            for x in range(width):
+                pos = row + 3 * x
+                bright = (new[pos + color] > 110
+                          and new[pos + color] - max(new[pos + other], new[pos + 2]) > 55
+                          and new[pos + color] - old[pos + color] > 25)
+                if bright and start is None:
+                    start = x
+                elif not bright and start is not None:
+                    if x - start >= 24:
+                        bars[color].append((y, start, x))
+                    start = None
+
+    def clusters(runs):
+        groups = []
+        for y, left, right in runs:
+            previous = next((group for group in groups
+                             if y - group[-1][0] <= 9
+                             and left <= max(stroke[2] for stroke in group) + 12
+                             and right >= min(stroke[1] for stroke in group) - 12), None)
+            if previous is None:
+                groups.append([(y, left, right)])
+            else:
+                previous.append((y, left, right))
+        spans = sorted((group[len(group) // 2][0], min(stroke[1] for stroke in group),
+                        max(stroke[2] for stroke in group)) for group in groups)
+        merged = []
+        for y, left, right in spans:
+            if merged and y - merged[-1][0] <= 9 and left <= merged[-1][2] + 12 and right >= merged[-1][1] - 12:
+                previous = merged.pop()
+                merged.append((previous[0], min(left, previous[1]), max(right, previous[2])))
+            else:
+                merged.append((y, left, right))
+        return merged
+
+    green = clusters(bars[1])
+    red = clusters(bars[0])
+    require(not red, "Red detection edges appeared. Face selection is ambiguous.")
+    require(len(green) == 2, f"Expected two edges for one face box; found {len(green)}")
+    top, bottom = sorted(green)
+    require(bottom[0] - top[0] >= 24 and abs(top[1] - bottom[1]) <= 12
+            and abs(top[2] - bottom[2]) <= 12, "Detection edges do not form one face box")
+    return {"top": top[0], "bottom": bottom[0], "left": top[1], "right": top[2]}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image")
+    parser.add_argument("action", choices=("node", "detect", "face", "track-candidate", "tooltip"))
+    parser.add_argument("--label")
+    parser.add_argument("--before")
+    parser.add_argument("--viewer-right", type=int)
+    args = parser.parse_args()
+    try:
+        if args.action == "face":
+            result = detected_face(args.before, args.image, args.viewer_right)
+        elif args.action == "node":
+            box = one(ocr(args.image), lambda label: label == words(args.label), "visible target node label")
+            x, _ = box.center
+            result = {"x": x, "y": box.top + 6 * box.height, "viewer_right": x}
+        elif args.action == "tooltip":
+            one(ocr(args.image), lambda label: label == "track forward then reverse", "tracking tooltip")
+            result = {"verified": True}
+        else:
+            header = one(ocr(args.image),
+                         lambda label: re.fullmatch(r"a[il]facerefinement", label.replace(" ", "")),
+                         "Face Refinement settings header")
+            width, height = dimensions(args.image)
+            x = max(0, header.left - 18 * header.height)
+            y = max(0, header.top - 2 * header.height)
+            crop = x, y, min(width - x, 55 * header.height), min(height - y, 16 * header.height)
+            controls = list(ocr(args.image, crop))
+            button_x = max(0, header.right - 6 * header.height)
+            button_y = header.bottom + header.height
+            button_region = (button_x, button_y, min(width - button_x, 23 * header.height),
+                             min(height - button_y, 3 * header.height))
+            button = list(ocr(args.image, button_region, page_mode="7"))
+            detect = one(button, lambda label: label.replace(" ", "") == "detectfacesinframe",
+                         "Detect Faces In Frame control")
+            one(controls, lambda label: label.endswith("show overlay"), "Show Overlay control")
+            x, y = detect.center
+            if args.action == "track-candidate":
+                x += int(header.height * 0.6)
+                y += int(header.height * 2.7)
+            result = {"x": x, "y": y}
+        print(json.dumps(result))
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"Resolve image state unverified. {error}\n")
+
+
+if __name__ == "__main__":
+    main()
