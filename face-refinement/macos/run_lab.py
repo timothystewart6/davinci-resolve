@@ -11,6 +11,7 @@ FUSCRIPT = Path("/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Libr
 BUSY_RESOLVE = {
     "Resolve has no focused project window",
     "Resolve left the disposable project or opened a dialog",
+    "Resolve changed windows or opened a dialog",
 }
 
 
@@ -171,8 +172,9 @@ def main(scratch):
     log("Verified persisted tracks for all three clips after reopening Resolve's project.")
 
 
-try:
-    main(Path(sys.argv[1]))
-except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-    log(f"Stopped safely. {error}")
-    sys.exit(1)
+if __name__ == "__main__":
+    try:
+        main(Path(sys.argv[1]))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        log(f"Stopped safely. {error}")
+        sys.exit(1)

@@ -72,3 +72,12 @@ The development worklist merges cover from all enabled higher tracks and picks t
 ### Interface direction
 
 The supplied concept already covers the intended track picker, clip list, progress view, advanced disclosure, and batch controls. Fusion UI Manager is sufficient for the compact, dependency-free manual worklist. A standalone SwiftUI interface can own the macOS permission identity and run a worker alongside Resolve. The Lua discovery and navigation remain separate from the interface. Add batch controls once the worker can report verified outcomes and safely stop between clips.
+
+
+## Active-timeline batch verification
+
+The signed native app resolves the active project and timeline by their IDs and scans one selected video track at a time. It uses the manual worklist's Color discovery and reference-frame navigation and rechecks the clip ID, timeline and source bounds, node index and label, and track before input. The app holds the snapshot for the queue. It exports one temporary Color still as needed and deletes only the still it grabbed. The app never saves or closes the active project as part of an editor batch.
+
+The duplicate timeline `Editor Batch Review` used unrelated Gaussian Blur nodes alongside Face Refinement. The UI listed four interviews on V1 and two cutaways on V2 when switching tracks. V1 processed three existing clips as **Previously tracked** and tracked a fourth, `Beauty 1`, with full source coverage from frames 5 through 42. A V2 run tracked its initial two clips independently. For the stop test, two fresh clips were appended to V2 only. The app skipped the two verified tracks and started `Stop A`. **Stop After Clip** was requested after the worker dispatched tracking. The UI reported **Stopped safely** at three of four. Fresh exports independently confirmed 41 frame records on `Stop A` and no persisted track on `Stop B`. The test ran on the duplicate, while the source timeline retained its three original clips.
+
+The Batch UI screenshot shows the stopped state. Image recognition in these tests used the local lab glyph calibration, a readable node label when selection needed to change, and Resolve's English Color interface. With no calibration, the worker requires an exact tracking tooltip before posting input. The tooltip-only path hasn't been independently qualified. A failed screen, identity, dialog, frame range, or verification check prevents blind retries or advancement to another clip.

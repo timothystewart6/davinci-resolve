@@ -8,91 +8,29 @@ import UniformTypeIdentifiers
 
 private let resolveID = "com.blackmagic-design.DaVinciResolve"
 
+func engineRoot() throws -> String {
+    guard let directory = Bundle.main.resourceURL?.appendingPathComponent("Engine"),
+          FileManager.default.fileExists(atPath: directory.path) else {
+        throw LabError("The Resolve integration files are unavailable.")
+    }
+    return directory.path
+}
+
 @main
-struct FaceRefinementProbe: App {
+struct FaceRefinementApp: App {
     var body: some Scene {
-        WindowGroup("Face Refinement Probe") {
-            ProbeView()
-                .frame(minWidth: 420, minHeight: 245)
+        WindowGroup("Batch Face Refinement") {
+            BatchView()
+                .frame(minWidth: 530, minHeight: 510)
         }
+        .defaultSize(width: 690, height: 680)
     }
 }
 
-private struct ProbeView: View {
-    @State private var result = "Check permissions to inspect the Resolve Color window."
-    @State private var checking = false
-    @State private var running = false
-    @State private var stopped = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Face Refinement Probe").font(.title2.bold())
-            Text("Inspect the disposable Resolve project to test which Color controls macOS can see.")
-                .foregroundStyle(.secondary)
-            HStack {
-                Button("Request Accessibility") {
-                    let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-                    _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
-                    refresh()
-                }
-                Button("Request Screen Recording") {
-                    _ = CGRequestScreenCaptureAccess()
-                    refresh()
-                }
-            }
-            HStack {
-                Button("Check permissions", action: refresh)
-                Button("Inspect Resolve") {
-                    checking = true
-                    Task {
-                        defer { checking = false }
-                        do {
-                            result = try await inspectResolve()
-                        } catch {
-                            result = error.localizedDescription
-                        }
-                    }
-                }
-                .disabled(checking)
-                .keyboardShortcut(.defaultAction)
-            }
-            Text(result)
-                .font(.callout.monospaced())
-                .textSelection(.enabled)
-                .accessibilityLabel(result)
-            HStack {
-                Button("Run disposable batch") {
-                    running = true
-                    stopped = false
-                    Task {
-                        defer { running = false }
-                        do {
-                            try await runLab(
-                                validate: { if stopped { throw LabError("Stopped by operator") } },
-                                show: { result = $0 }
-                            )
-                        } catch {
-                            result = error.localizedDescription
-                        }
-                    }
-                }
-                .disabled(running || checking)
-                Button("Stop") { stopped = true }
-                    .disabled(!running || stopped)
-            }
-        }
-        .padding(20)
-    }
-
-    private func refresh() {
-        result = permissionSummary()
-    }
-}
-
-private func permissionSummary() -> String {
+func permissionSummary() -> String {
     let accessibility = AXIsProcessTrusted() ? "granted" : "required"
     let recording = CGPreflightScreenCaptureAccess() ? "granted" : "required"
-    return "Accessibility \(accessibility)\nScreen Recording \(recording)"
+    return "Accessibility \(accessibility) · Screen Recording \(recording)"
 }
 
 private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -103,7 +41,7 @@ private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
     return value
 }
 
-private func inspectResolve() async throws -> String {
+func inspectResolve() async throws -> String {
     guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else { return permissionSummary() }
     guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: resolveID).first else {
         return "Open Resolve on the Color page of the disposable project."
@@ -151,21 +89,20 @@ private func inspectResolve() async throws -> String {
     """
 }
 
-private struct LabError: LocalizedError {
+struct LabError: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
 }
 
 @MainActor
-private func runLab(validate: () throws -> Void, show: (String) -> Void) async throws {
+func runBatch(snapshot: BatchSnapshot, checkpoint: (Bool) async -> Bool,
+              show: (String) -> Void, update: (String, ClipState, String) -> Void) async throws {
     guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else {
         throw LabError(permissionSummary())
     }
-    guard let root = Bundle.main.object(forInfoDictionaryKey: "FaceRefinementSourceRoot") as? String else {
-        throw LabError("Development source directory is unavailable")
-    }
+    let root = try engineRoot()
     guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: resolveID).first else {
-        throw LabError("Open Resolve with the three-clip disposable timeline")
+        throw LabError("Open the timeline you scanned in Resolve")
     }
     if NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
         NSApp.yieldActivation(to: app)
@@ -179,13 +116,12 @@ private func runLab(validate: () throws -> Void, show: (String) -> Void) async t
         }
         let deadline = ContinuousClock.now + .seconds(3)
         while NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
-            try validate()
             guard ContinuousClock.now < deadline else { throw LabError("Could not bring Resolve to the foreground") }
             try await Task.sleep(for: .milliseconds(50))
         }
     }
     let scratch = FileManager.default.temporaryDirectory
-        .appendingPathComponent("face-refinement-lab-" + UUID().uuidString, isDirectory: true)
+        .appendingPathComponent("face-refinement-batch-" + UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false,
                                             attributes: [.posixPermissions: 0o700])
     let process = Process()
@@ -193,7 +129,9 @@ private func runLab(validate: () throws -> Void, show: (String) -> Void) async t
     let output = Pipe()
     process.executableURL = URL(fileURLWithPath:
         "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolvePython")
-    process.arguments = [root + "/macos/run-lab.py", scratch.path]
+    let plan = scratch.appendingPathComponent("queue.json")
+    try JSONEncoder().encode(snapshot).write(to: plan)
+    process.arguments = [root + "/macos/run-batch.py", "run", plan.path, scratch.path]
     var env = ProcessInfo.processInfo.environment
     env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
     if let glyph = Bundle.main.url(forResource: "TrackGlyph", withExtension: "json") {
@@ -212,6 +150,7 @@ private func runLab(validate: () throws -> Void, show: (String) -> Void) async t
     let ax = AXUIElementCreateApplication(app.processIdentifier)
     AXUIElementSetMessagingTimeout(ax, 0.5)
     var screenFrame: CGRect?
+    var capturedWindow: CGWindowID?
     var pixelSize: CGSize?
     var captures = 0
     for try await line in output.fileHandleForReading.bytes.lines {
@@ -219,21 +158,26 @@ private func runLab(validate: () throws -> Void, show: (String) -> Void) async t
         do {
             guard let request = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                   let operation = request["operation"] as? String else {
-                throw LabError("Invalid request from the lab worker")
+                throw LabError("Invalid request from the batch worker")
             }
             if operation == "log", let message = request["message"] as? String {
                 show(message)
+            } else if operation == "clip", let id = request["id"] as? String,
+                      let raw = request["state"] as? String, let state = ClipState(rawValue: raw),
+                      let message = request["message"] as? String {
+                update(id, state, message)
+            } else if operation == "checkpoint" {
+                response["stop"] = await checkpoint(request["betweenClips"] as? Bool == true)
             } else {
-                try validate()
-                guard let focused = attribute(ax, kAXFocusedWindowAttribute),
+                    guard let focused = attribute(ax, kAXFocusedWindowAttribute),
                       CFGetTypeID(focused) == AXUIElementGetTypeID() else {
                     throw LabError("Resolve has no focused project window")
                 }
                 let windowElement = unsafeBitCast(focused, to: AXUIElement.self)
                 let title = attribute(windowElement, kAXTitleAttribute) as? String
-                guard title?.hasPrefix("Face Refinement API Lab ") == true,
+                guard title == snapshot.project,
                       attribute(windowElement, kAXSubroleAttribute) as? String != kAXDialogSubrole else {
-                    throw LabError("Resolve left the disposable project or opened a dialog")
+                    throw LabError("Resolve changed windows or opened a dialog")
                 }
                 switch operation {
                 case "check":
@@ -242,10 +186,10 @@ private func runLab(validate: () throws -> Void, show: (String) -> Void) async t
                     let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
                     let windows = content.windows.filter {
                         $0.owningApplication?.processID == app.processIdentifier
-                            && $0.title?.hasPrefix("Face Refinement API Lab ") == true && $0.isOnScreen
+                            && $0.title == snapshot.project && $0.isOnScreen
                     }
                     guard windows.count == 1, let window = windows.first else {
-                        throw LabError("Could not identify one visible disposable Resolve window")
+                        throw LabError("Could not identify the selected Resolve project window")
                     }
                     let filter = SCContentFilter(desktopIndependentWindow: window)
                     let config = SCStreamConfiguration()
@@ -262,14 +206,18 @@ private func runLab(validate: () throws -> Void, show: (String) -> Void) async t
                     CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
                     guard CGImageDestinationFinalize(destination) else { throw LabError("Resolve window image write failed") }
                     screenFrame = window.frame
+                    capturedWindow = window.windowID
                     pixelSize = CGSize(width: image.width, height: image.height)
                     response["path"] = path.path
                 case "click", "hover":
-                    guard let frame = screenFrame, let size = pixelSize,
+                    guard let frame = screenFrame, let size = pixelSize, let windowID = capturedWindow,
+                          let current = (CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]])?.first,
+                          let bounds = current[kCGWindowBounds as String] as? [String: Any],
+                          CGRect(dictionaryRepresentation: bounds as CFDictionary) == frame,
                           let x = request["x"] as? Double, let y = request["y"] as? Double,
                           x > 0, y > 0, x < size.width, y < size.height,
                           NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
-                        throw LabError("Bring the disposable Resolve window to the foreground before starting")
+                        throw LabError("Resolve moved, resized, or lost focus before input")
                     }
                     let point = CGPoint(x: frame.minX + x * frame.width / size.width,
                                         y: frame.minY + y * frame.height / size.height)
@@ -288,7 +236,7 @@ private func runLab(validate: () throws -> Void, show: (String) -> Void) async t
                         event.post(tap: .cghidEventTap)
                     }
                 default:
-                    throw LabError("Unknown lab request")
+                    throw LabError("Unknown batch request")
                 }
             }
         } catch {

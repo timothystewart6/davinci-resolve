@@ -188,14 +188,20 @@ def track_glyph(path, point, calibration):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image")
-    parser.add_argument("action", choices=("node", "detect", "face", "track-candidate", "track-glyph", "tooltip"))
+    parser.add_argument("action", choices=("clip-mode", "node", "detect", "face", "track-candidate", "track-glyph", "tooltip"))
     parser.add_argument("--label")
     parser.add_argument("--before")
     parser.add_argument("--viewer-right", type=int)
     parser.add_argument("--calibration", type=Path)
     args = parser.parse_args()
     try:
-        if args.action == "face":
+        if args.action == "clip-mode":
+            width, height = dimensions(args.image)
+            headings = [(label, box) for label, box in ocr(args.image)
+                        if width * 0.60 < box.center[0] < width * 0.90 and box.top < height * 0.055]
+            box = one(headings, lambda label: label in ("clip", "clip v"), "Color graph Clip mode heading")
+            result = {"viewer_right": box.center[0]}
+        elif args.action == "face":
             result = detected_face(args.before, args.image, args.viewer_right)
         elif args.action == "node":
             box = one(ocr(args.image), lambda label: label == words(args.label), "visible target node label")

@@ -1,0 +1,186 @@
+"""Read Resolve's selected track and process a reviewed, immutable clip queue."""
+import itertools
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import time
+
+from compression import zstd
+HERE = Path(__file__).resolve().parent
+shared = runpy.run_path(str(HERE / "run_lab.py"))
+FUSCRIPT, ask, locate, shot, until = (shared[name] for name in ("FUSCRIPT", "ask", "locate", "shot", "until"))
+read_track = runpy.run_path(str(HERE / "verify-track.py"))["read_track"]
+BRIDGE = HERE / "batch-bridge.lua"
+COUNTER = itertools.count(1)
+
+
+def bridge(action, track=None, context=None, clip=None, **arguments):
+    env = {
+        "ROOT": str(HERE.parent), "ACTION": action,
+        "TRACK": "" if track is None else str(track),
+    } | {key.upper(): str(value) for key, value in arguments.items()}
+    if context:
+        env.update(PROJECT_ID=context["projectID"], TIMELINE_ID=context["timelineID"])
+    if clip:
+        env.update(CLIP_ID=clip["id"], START=str(clip["start"]), END=str(clip["end"]),
+                   NODE=str(clip["node"]), LABEL=clip["label"], SOURCE_FIRST=str(clip["sourceFirst"]),
+                   SOURCE_LAST=str(clip["sourceLast"]))
+    call = subprocess.run([FUSCRIPT, "-l", "lua", BRIDGE], capture_output=True, text=True, timeout=20,
+                          env=os.environ | {f"FACE_REFINEMENT_{key}": value for key, value in env.items()})
+    rows = [line.split("|") for line in call.stdout.splitlines() if line.startswith("BATCH|")]
+    if call.returncode or not rows:
+        issue = next((line.partition("batch-bridge.lua:")[2].partition(": ")[2]
+                      for line in (call.stderr + "\n" + call.stdout).splitlines()
+                      if "batch-bridge.lua:" in line), "")
+        raise RuntimeError(issue or f"Resolve did not complete {action}")
+    return [(row[1], [bytes.fromhex(value).decode() for value in row[2:]]) for row in rows]
+
+
+def scan(track):
+    rows = bridge("scan", track)
+    project_id, timeline_id, project, timeline = rows[0][1]
+    result = {"projectID": project_id, "timelineID": timeline_id, "project": project, "timeline": timeline,
+              "track": track, "tracks": [], "clips": []}
+    for kind, values in rows[1:]:
+        if kind == "track":
+            result["tracks"].append({"id": int(values[0]), "label": values[1]})
+        elif kind == "clip":
+            cid, name, tc, result_text, first, last, node, label, first_source, last_source = values
+            result["clips"].append({
+                "id": cid, "name": name, "timecode": tc, "detail": result_text, "label": label,
+                "state": "failed" if result_text.startswith("Failed") else "skipped" if result_text else "ready",
+                "start": float(first), "end": float(last), "node": int(node) if node else None,
+                "sourceFirst": int(first_source) if first_source else None,
+                "sourceLast": int(last_source) if last_source else None,
+            })
+    return result
+
+
+def coverage(path, clip):
+    frames = read_track(path, clip["node"])
+    if not frames:
+        return "empty"
+    # A complete track can include more frames if the clip was trimmed afterward.
+    first, last = clip["sourceFirst"], clip["sourceLast"]
+    local = [frame for frame in frames if first <= frame <= last]
+    return "verified" if len(local) == last - first + 1 and local[0] == first and local[-1] == last else "partial"
+
+
+def checkpoint(*, between_clips=False):
+    if ask("checkpoint", betweenClips=between_clips).get("stop"):
+        raise Stopped()
+
+
+class Stopped(Exception):
+    pass
+
+
+def report(scratch, clip, state, detail):
+    status = scratch / "status.json"
+    pending = status.with_suffix(".next")
+    pending.write_text(json.dumps({"id": clip["id"], "state": state, "detail": detail}))
+    pending.replace(status)
+    ask("clip", id=clip["id"], state=state, message=detail)
+
+
+def main(snapshot, scratch):
+    glyph = os.environ.get("FACE_REFINEMENT_LAB_GLYPH")
+    track = snapshot["track"]
+    for clip in snapshot["clips"]:
+        if clip["state"] != "ready":
+            continue
+        checkpoint(between_clips=True)
+        report(scratch, clip, "processing", "Checking the existing track")
+        try:
+            tc = bridge("open", track, snapshot, clip)[0][1][0]
+
+            def guard():
+                bridge("guard", track, snapshot, clip, timecode=tc)
+
+            def export():
+                prefix = f"batch_{next(COUNTER)}"
+                try:
+                    bridge("export", track, snapshot, clip, scratch=scratch, prefix=prefix)
+                except RuntimeError as error:
+                    if "temporary Gallery still" in str(error):
+                        raise ValueError(str(error)) from error
+                    raise
+                paths = list(scratch.glob(f"{prefix}_*.drx"))
+                if len(paths) != 1:
+                    raise RuntimeError("Expected one exported Color grade")
+                try:
+                    return coverage(paths[0], clip)
+                finally:
+                    for path in scratch.glob(f"{prefix}_*"):
+                        path.unlink()
+
+            state = until(time.monotonic() + 12, export)
+            if state == "verified":
+                report(scratch, clip, "previouslyTracked", "Verified existing track on every visible source frame")
+                continue
+            if state != "empty":
+                report(scratch, clip, "skipped", "Existing tracking covers only part of the clip")
+                continue
+
+            checkpoint()
+            first = shot()
+            mode = locate(first, "clip-mode")
+            try:
+                detect = locate(first, "detect")
+            except RuntimeError:
+                if not clip["label"].strip():
+                    raise RuntimeError(f"Select Color node {clip['node']:02d} or give it a distinct visible label") from None
+                target = locate(first, "node", "--label", clip["label"])
+                guard()
+                ask("click", x=target["x"], y=target["y"])
+                first = shot()
+                locate(first, "clip-mode")
+                detect = locate(first, "detect")
+            track_button = (locate(first, "track-glyph", "--calibration", glyph) if glyph
+                            else locate(first, "track-candidate"))
+            guard()
+            ask("click", **detect)
+            until(time.monotonic() + 20, lambda: locate(
+                shot(), "face", "--before", first, "--viewer-right", str(mode["viewer_right"])
+            ))
+            checkpoint()
+            if not glyph:
+                guard()
+                ask("hover", **track_button)
+                until(time.monotonic() + 10, lambda: locate(shot(), "tooltip"))
+            guard()
+            ask("click", **track_button)
+            report(scratch, clip, "processing", "Tracking · waiting for full frame coverage")
+
+            def observed():
+                if export() != "verified":
+                    raise RuntimeError("Tracking has not covered every visible source frame")
+
+            until(time.monotonic() + 180, observed, allow_busy_resolve=True)
+            report(scratch, clip, "tracked", "Verified track on every visible source frame")
+        except Stopped:
+            report(scratch, clip, "ready", "Stopped before starting tracking on this clip")
+            raise
+        except (RuntimeError, ValueError, OSError, TypeError, zstd.ZstdError, subprocess.SubprocessError) as error:
+            report(scratch, clip, "failed", str(error))
+            raise
+    ask("log", message="Batch complete")
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "scan":
+        try:
+            print(json.dumps(scan(int(sys.argv[2]) if len(sys.argv) > 2 else None)))
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            sys.exit(str(error))
+    else:
+        try:
+            main(json.loads(Path(sys.argv[2]).read_text()), Path(sys.argv[3]))
+        except Stopped:
+            ask("log", message="Stopped safely")
+        except (RuntimeError, ValueError, OSError, TypeError, zstd.ZstdError, subprocess.SubprocessError) as error:
+            ask("log", message=f"Batch paused. {error}")
+            sys.exit(1)

@@ -4,13 +4,13 @@ Small utilities that reduce repetitive editing and grading work in DaVinci Resol
 
 | Utility | What it does |
 | --- | --- |
-| [Face Refinement Worklist](face-refinement/README.md) | Find existing AI Face Refinement nodes on a video track and open each clip in Color at a visible reference frame. |
+| [Batch Face Refinement](face-refinement/README.md) | Track existing AI Face Refinement nodes on a selected video track, verify coverage, and skip completed tracks. Includes a manual Color worklist. |
 
-[Preview the Face Refinement Worklist](face-refinement/docs/worklist.jpg)
+[Preview Batch Face Refinement](face-refinement/docs/batch.jpg)
 
 ## Compatibility
 
-The Face Refinement worklist was tested with an English-language installation of Resolve Studio 21.2.1.7 on Apple Silicon macOS. Each utility lists its verified versions and requirements.
+Batch Face Refinement and the manual worklist were tested with an English-language installation of Resolve Studio 21.2.1.7 on Apple Silicon macOS. Each utility lists its verified versions and requirements.
 
 ## Contributing
 

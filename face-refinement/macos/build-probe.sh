@@ -28,21 +28,26 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <dict>
   <key>CFBundleExecutable</key><string>FaceRefinementProbe</string>
   <key>CFBundleIdentifier</key><string>io.github.timothystewart6.resolve-face-refinement-probe.signed</string>
-  <key>CFBundleName</key><string>Face Refinement Probe (Signed)</string>
+  <key>CFBundleName</key><string>Batch Face Refinement</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
-  <key>NSScreenCaptureUsageDescription</key><string>Inspect the Resolve Color window during Face Refinement development.</string>
+  <key>NSScreenCaptureUsageDescription</key><string>Find Face Refinement controls and verify face detection in the Resolve Color window.</string>
 </dict>
 </plist>
 PLIST
-/usr/libexec/PlistBuddy -c "Add :FaceRefinementSourceRoot string $(dirname "$source_dir")" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $build_number" "$app/Contents/Info.plist"
+engine="$app/Contents/Resources/Engine"
+mkdir -p "$engine/macos"
+cp "$source_dir/../Face Refinement Worklist.lua" "$engine/"
+for file in batch-bridge.lua locate-ui.py run-batch.py run_lab.py verify-track.py; do
+    cp "$source_dir/$file" "$engine/macos/"
+done
 if [ -n "${FACE_REFINEMENT_LAB_GLYPH:-}" ]; then
     mkdir -p "$app/Contents/Resources"
     cp "$FACE_REFINEMENT_LAB_GLYPH" "$app/Contents/Resources/TrackGlyph.json"
 fi
 swiftc -parse-as-library -target "$(uname -m)-apple-macos14.0" \
-    "$source_dir/Probe.swift" -o "$app/Contents/MacOS/FaceRefinementProbe"
+    "$source_dir/Probe.swift" "$source_dir/BatchView.swift" -o "$app/Contents/MacOS/FaceRefinementProbe"
 codesign --sign "$identity" "$app"
 codesign --verify --strict "$app"
