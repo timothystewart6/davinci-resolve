@@ -205,10 +205,11 @@ class RecoveryTests(unittest.TestCase):
 
     def test_persistent_face_box_requires_independent_confirmation(self):
         box = {"left": 40, "right": 80, "top": 30, "bottom": 70}
+        edge_problem = "Expected two edges for one face box; found 0"
 
         def locate(image, action, *options):
             if action == "face":
-                raise RuntimeError("Resolve image state unverified. Expected two edges for one face box; found 0")
+                raise RuntimeError(f"Resolve image state unverified. {edge_problem}")
             if action == "face-box":
                 return box
             return {"viewer_right": 100, "x": 10, "y": 20}
@@ -216,17 +217,22 @@ class RecoveryTests(unittest.TestCase):
         clip = self.clip | {"sourceLast": 0}
         find = batch["find_reference_face"]
         ask = Mock(return_value={"verified": True})
+        export = Mock(side_effect=AssertionError("Detection must use the same viewer capture"))
         with patch.dict(find.__globals__, {
             "ask": ask, "bridge": Mock(), "checkpoint": Mock(), "shot": Mock(return_value="capture.jpg"),
-            "locate": locate, "export_grade": lambda *args: nullcontext(Path("sample.drx")),
+            "locate": locate, "export_grade": export,
             "until": lambda deadline, check: check(),
         }):
             self.assertEqual(find(self.snapshot, clip, Path("."), "01:00:01:00", 0),
                              ("01:00:01:00", "capture.jpg"))
-            ask.assert_called_with("verify-face-box", path="capture.jpg", still="sample.png", **box)
+            ask.assert_called_with("verify-face-box", path="capture.jpg", viewer_right=100, **box)
+            edge_problem = "Detection edges do not form one face box"
+            self.assertEqual(find(self.snapshot, clip, Path("."), "01:00:01:00", 0),
+                             ("01:00:01:00", "capture.jpg"))
             ask.return_value = {"verified": False}
-            with self.assertRaises(batch["FaceUnconfirmed"]):
+            with self.assertRaisesRegex(batch["FaceUnconfirmed"], "did not line up"):
                 find(self.snapshot, clip, Path("."), "01:00:01:00", 0)
+        export.assert_not_called()
 
     def test_focus_loss_reopens_same_clip_and_refreshes_tracking_target(self):
         prepare = batch["start_clip_tracking"]
@@ -379,6 +385,20 @@ class RecoveryTests(unittest.TestCase):
             for x in (left, right):
                 frame[3 * (y * width + x) + 1] = 220
         self.assertEqual(probe(frame, width, height, (top, left, right)), [(bottom, left, right)])
+
+    def test_unchanged_green_box_rejects_a_second_red_box(self):
+        width, height, viewer_right = 320, 200, 280
+        frame = bytearray(viewer_right * (height * 7 // 10) * 3)
+        for left, channel in ((30, 1), (160, 0)):
+            for offset in range(51):
+                for x, y in ((left + offset, 20), (left + offset, 70),
+                             (left, 20 + offset), (left + 50, 20 + offset)):
+                    frame[3 * (y * viewer_right + x) + channel] = 220
+        probe = image_probe["detected_face"]
+        with patch.dict(probe.__globals__, {"dimensions": Mock(return_value=(width, height)),
+                                            "pixels": Mock(return_value=frame)}):
+            with self.assertRaisesRegex(ValueError, "A red face box is also visible"):
+                probe(None, Path("viewer.jpg"), viewer_right)
 
 
 if __name__ == "__main__":

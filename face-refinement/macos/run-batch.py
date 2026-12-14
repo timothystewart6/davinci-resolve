@@ -333,6 +333,10 @@ def find_reference_face(snapshot, clip, scratch, timecode, anchor):
     first_source, last_source = clip["sourceFirst"], clip["sourceLast"]
     candidates = [None, *reference_frames(first_source, last_source, anchor)]
     problem = "No unobstructed sample frame was available"
+    unconfirmed_edges = (
+        "Resolve image state unverified. Expected two edges for one face box;",
+        "Resolve image state unverified. Detection edges do not form one face box",
+    )
 
     for source_frame in candidates:
         checkpoint()
@@ -359,19 +363,20 @@ def find_reference_face(snapshot, clip, scratch, timecode, anchor):
             try:
                 locate(after, "face", "--before", before, *viewer)
             except RuntimeError as error:
-                # Resolve can leave a green detection box in place on a later
-                # frame. Require its complete geometry and independent face
-                # confirmation before accepting it without a visible change.
-                if not str(error).startswith("Resolve image state unverified. Expected two edges for one face box;"):
+                # A repeated detection can leave the same box in place or
+                # redraw just part of it. Verify the complete visible box and
+                # the face in that same capture before seeking away.
+                if not str(error).startswith(unconfirmed_edges):
                     raise
                 try:
                     box = locate(after, "face-box", *viewer)
-                except RuntimeError:
+                except RuntimeError as box_error:
+                    if str(box_error).startswith("Resolve image state unverified. A red face box is also visible"):
+                        raise
                     raise error from None
                 bridge("guard", track, snapshot, clip, timecode=timecode)
-                with export_grade(scratch, snapshot, clip) as grade:
-                    if not ask("verify-face-box", path=after, still=str(grade.with_suffix(".png")), **box).get("verified"):
-                        raise error
+                if not ask("verify-face-box", path=after, viewer_right=mode["viewer_right"], **box).get("verified"):
+                    raise FaceUnconfirmed("The green box did not line up with a single face in the Color viewer")
             return after
 
         # Retry the starting frame as an editor would, then sample other frames
@@ -387,10 +392,9 @@ def find_reference_face(snapshot, clip, scratch, timecode, anchor):
                 timeout = 5 if source_frame is None else 4
                 confirmed = until(time.monotonic() + timeout, selected_face)
             except RuntimeError as error:
-                if not str(error).startswith((
-                    "Resolve image state unverified. Expected two edges for one face box;",
+                if not isinstance(error, FaceUnconfirmed) and not str(error).startswith((*unconfirmed_edges,
                     "Resolve image state unverified. Red detection edges appeared.",
-                    "Resolve image state unverified. Detection edges do not form one face box",
+                    "Resolve image state unverified. A red face box is also visible",
                 )):
                     raise
                 problem = str(error)

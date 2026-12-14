@@ -84,29 +84,29 @@ def pixels(path, crop):
                "-pix_fmt", "rgb24", "-frames:v", "1", "-f", "rawvideo", "pipe:1")
 
 
-def matching_face_edge(image, width, height, edge):
-    """Find the other edge of a square green box with one freshly drawn edge."""
+def matching_face_edge(image, width, height, edge, channel=1):
+    """Find the opposite edge and both sides of a square face overlay."""
     y, left, right = edge
     span = right - left
     minimum, maximum = round(span * 0.72), round(span * 1.28)
     margin = max(4, round(span * 0.045))
 
-    def green(x, row):
+    def overlay_pixel(x, row):
         offset = 3 * (row * width + x)
-        red, green, blue = image[offset:offset + 3]
-        return green > 110 and green - max(red, blue) > 55
+        color = image[offset + channel]
+        return color > 110 and color - max(image[offset + 1 - channel], image[offset + 2]) > 55
 
     matches = []
     for low, high in ((y - maximum, y - minimum), (y + minimum, y + maximum)):
         rows = [row for row in range(max(0, low), min(height - 1, high) + 1)
-                if sum(green(x, row) for x in range(left, right)) >= 0.82 * span]
+                if sum(overlay_pixel(x, row) for x in range(left, right)) >= 0.82 * span]
         if not rows or rows[-1] - rows[0] > 2 * margin:
             continue
         opposite = rows[len(rows) // 2]
         top, bottom = sorted((y, opposite))
         sides = (range(max(0, left - margin), min(width, left + margin + 1)),
                  range(max(0, right - margin), min(width, right + margin + 1)))
-        if all(sum(any(green(x, row) for x in side) for row in range(top, bottom + 1))
+        if all(sum(any(overlay_pixel(x, row) for x in side) for row in range(top, bottom + 1))
                >= 0.7 * (bottom - top + 1) for side in sides):
             matches.append((opposite, left, right))
     return matches
@@ -178,6 +178,8 @@ def detected_face(before, after, viewer_right):
         opposite = matching_face_edge(new, width, height, top)
         require(len(opposite) == 1 and abs(opposite[0][0] - bottom[0]) <= 8,
                 "The persistent green box does not have four sides")
+        require(not any(matching_face_edge(new, width, height, edge, channel=0) for edge in red),
+                "A red face box is also visible. Face selection is ambiguous.")
     return {"top": top[0], "bottom": bottom[0], "left": top[1], "right": top[2]}
 
 
