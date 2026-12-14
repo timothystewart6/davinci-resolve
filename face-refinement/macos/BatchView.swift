@@ -3,7 +3,7 @@ import CoreGraphics
 import SwiftUI
 
 enum ClipState: String, Codable {
-    case ready, processing, previouslyTracked, tracked, needsRepair, skipped, failed
+    case ready, processing, previouslyTracked, tracked, trackedWithGaps, needsRepair, skipped, failed
 
     var name: String {
         switch self {
@@ -11,6 +11,7 @@ enum ClipState: String, Codable {
         case .processing: "Processing"
         case .previouslyTracked: "Previously tracked"
         case .tracked: "Tracked"
+        case .trackedWithGaps: "Tracked with accepted gaps"
         case .needsRepair: "Needs repair"
         case .skipped: "Skipped"
         case .failed: "Failed"
@@ -21,7 +22,7 @@ enum ClipState: String, Codable {
         switch self {
         case .ready: "circle"
         case .processing: "arrow.trianglehead.clockwise"
-        case .previouslyTracked, .tracked: "checkmark.circle"
+        case .previouslyTracked, .tracked, .trackedWithGaps: "checkmark.circle"
         case .skipped: "minus.circle"
         case .needsRepair, .failed: "exclamationmark.circle"
         }
@@ -29,7 +30,7 @@ enum ClipState: String, Codable {
 
     var color: Color {
         switch self {
-        case .tracked, .previouslyTracked: .green
+        case .tracked, .previouslyTracked, .trackedWithGaps: .green
         case .processing: .accentColor
         case .needsRepair, .failed: .orange
         default: .secondary
@@ -76,18 +77,21 @@ struct BatchSnapshot: Codable {
 
 private struct RepairResult: Decodable, Sendable {
     let gaps: [FrameGap]?
+    let accepted: [FrameGap]?
+    let detail: String?
     let sourceFrame: Int?
     let timecode: String?
 }
 
 enum RepairAction {
-    case seek(Int), step(Int), verify
+    case seek(Int), step(Int), verify, accept(FrameGap)
 
     var arguments: [String] {
         switch self {
         case .seek(let source): ["seek", String(source)]
         case .step(let offset): ["step", String(offset)]
         case .verify: ["verify"]
+        case .accept(let gap): ["accept", String(gap.first), String(gap.last)]
         }
     }
 }
@@ -157,7 +161,9 @@ struct BatchView: View {
 
     private var clips: [BatchClip] { snapshot?.clips ?? [] }
     private var ready: Int { clips.filter { $0.state == .ready }.count }
-    private var tracked: Int { clips.filter { $0.state == .tracked || $0.state == .previouslyTracked }.count }
+    private var tracked: Int {
+        clips.filter { $0.state == .tracked || $0.state == .previouslyTracked || $0.state == .trackedWithGaps }.count
+    }
     private var failed: Int { clips.filter { $0.state == .failed }.count }
     private var canRetry: Bool { clips.contains { $0.state == .failed && $0.node != nil } }
     private var repairClip: BatchClip? { clips.first { $0.state == .needsRepair } }
@@ -341,6 +347,9 @@ struct BatchView: View {
                     Button("After Gap") { repair(.seek(gap.last + 1), clip: clip) }
                         .disabled(gap.last >= (clip.sourceLast ?? gap.last))
                 }
+                Button("Mark \(gap.first)–\(gap.last) Intentionally Untracked") { repair(.accept(gap), clip: clip) }
+                    .disabled(gap.first == clip.sourceFirst && gap.last == clip.sourceLast)
+                    .help("Save this missing range as a timeline marker. Existing landmarks stay in place.")
             } else {
                 Text("Coverage is unverified. Check the track on the intended clip in Color.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -382,10 +391,11 @@ struct BatchView: View {
                 if let gaps = result.gaps {
                     gapIndex = 0
                     if gaps.isEmpty {
-                        updateRepair(clip.id, state: .tracked, detail: "Verified repaired track on all visible frames")
+                        let state: ClipState = result.accepted?.isEmpty == false ? .trackedWithGaps : .tracked
+                        updateRepair(clip.id, state: state, detail: result.detail ?? "Verified repaired track on all visible frames")
                         append("Repair verified. Resume when ready.")
                     } else {
-                        updateRepair(clip.id, state: .needsRepair, detail: "Tracking still has gaps", gaps: gaps)
+                        updateRepair(clip.id, state: .needsRepair, detail: result.detail ?? "Tracking still has gaps", gaps: gaps)
                         append("Tracking still has gaps. Review the missing source frames.")
                     }
                 } else if let sourceFrame = result.sourceFrame, let timecode = result.timecode {
@@ -549,7 +559,7 @@ struct BatchView: View {
                             trackSeconds += Date().timeIntervalSince(trackStarted)
                             timedTracks += 1
                         }
-                        if state == .tracked || state == .previouslyTracked || state == .skipped || state == .failed {
+                        if state == .tracked || state == .previouslyTracked || state == .trackedWithGaps || state == .skipped || state == .failed {
                             processed += 1
                         }
                         if state != .processing { trackStarted = nil }

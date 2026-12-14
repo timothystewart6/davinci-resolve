@@ -1,4 +1,4 @@
--- Read-only discovery and narrowly scoped Color navigation and grade snapshots.
+-- Color discovery, navigation, grade snapshots, and accepted gap markers.
 local root = assert(os.getenv('FACE_REFINEMENT_ROOT'))
 local worklist = assert(loadfile(root .. '/Face Refinement Worklist.lua'))('worklist-test')
 local r = assert(bmd.scriptapp('Resolve'), 'Open DaVinci Resolve Studio first')
@@ -123,7 +123,39 @@ if action == 'seek' or action == 'step' then
 end
 local active = assert(timeline:GetCurrentVideoItem(), 'No active clip')
 assert(active:GetUniqueId() == id, 'Resolve switched to a different clip')
-if action == 'guard' then
+if action == 'accept-gap' or action == 'accepted-gaps' then
+    local prefix = assert(os.getenv('FACE_REFINEMENT_PREFIX'))
+    assert(prefix:match('^face%-refinement%-gap%-v1:%x+:$'), 'Invalid gap marker scope')
+    local origin = row.first - timeline:GetStartFrame()
+    local markers = assert(timeline:GetMarkers(), 'Cannot read timeline markers')
+    if action == 'accept-gap' then
+        local low = tonumber(os.getenv('FACE_REFINEMENT_GAP_FIRST'))
+        local high = tonumber(os.getenv('FACE_REFINEMENT_GAP_LAST'))
+        local token = os.getenv('FACE_REFINEMENT_TOKEN')
+        assert(low and high and low % 1 == 0 and high % 1 == 0 and low >= first and high <= last and low <= high
+            and token == prefix .. low .. ':' .. high, 'Invalid missing source range')
+        local offset, duration = origin + low - first, high - low + 1
+        local existing = markers[offset]
+        if existing then
+            assert(existing.customData == token and existing.duration == duration,
+                'A timeline marker starts at this frame. Move it in Resolve before accepting the gap.')
+        else
+            assert(timeline:AddMarker(offset, 'Yellow', 'Face Refinement · Intentionally untracked',
+                ('Source frames %d–%d inclusive'):format(low, high), duration, token),
+                'Resolve could not add the accepted gap marker')
+        end
+    else
+        for offset, marker in pairs(markers) do
+            if type(marker.customData) == 'string' and marker.customData:sub(1, #prefix) == prefix then
+                local low = first + offset - origin
+                local high = low + marker.duration - 1
+                if low % 1 == 0 and high % 1 == 0 then
+                    emit('gap', ('%.0f'):format(low), ('%.0f'):format(high), marker.customData)
+                end
+            end
+        end
+    end
+elseif action == 'guard' then
     assert(timeline:GetCurrentTimecode() == os.getenv('FACE_REFINEMENT_TIMECODE'), 'Resolve left the reference frame')
 elseif action == 'export' then
     local album = assert(project:GetGallery():GetCurrentStillAlbum(), 'Select a regular Gallery still album in Color')

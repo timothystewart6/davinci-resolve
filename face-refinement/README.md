@@ -29,7 +29,9 @@ If Resolve loses the face and leaves missing frames, the app pauses on **Needs r
 1. Wait for Resolve to stop tracking. In Color, select the Face Refinement node listed in the repair panel.
 2. Pick a missing source range. **Go to Gap** jumps to its first frame. **Step Back** and **Step Forward** move one frame at a time from the current Color playhead. Use **Before Gap** or **After Gap** to reach the frame on either side, or move the playhead in Color to a later frame where the intended face is clearly visible.
 3. Correct the face in Color as needed. Use Resolve's forward or reverse tracking controls to work into the gap from a frame with a usable face.
-4. Click **Verify Repair** to refresh the coverage. The batch can resume once every frame is covered. If the face stays out of view, choose **Skip Clip** and resume the remaining clips. Skipping keeps the partial track.
+4. Click **Verify Repair** to refresh the coverage. If the face is out of view for the selected range, click **Mark [range] Intentionally Untracked**. Once every missing range is repaired or accepted, click **Resume Batch**. **Skip Clip** is available when you want to leave the entire clip for later.
+
+An accepted range is stored as a yellow **Face Refinement · Intentionally untracked** marker on the Resolve timeline. Save the Resolve project to keep it. The batch checks the marker and current tracking coverage before showing **Tracked with accepted gaps**. Delete that marker in Resolve to review the range again. If a marker already starts on the same frame, move it before accepting the range.
 
 The repair controls move the playhead and read tracking data. Face selection and corrections happen in Resolve. Resolve's own tracking controls can update landmarks on frames that were already tracked, so review the overlay on both sides of a gap after backtracking. Coverage verification checks for saved landmarks at each frame.
 

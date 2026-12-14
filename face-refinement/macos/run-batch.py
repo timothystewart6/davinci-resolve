@@ -1,4 +1,5 @@
 """Read Resolve's selected track and process a reviewed, immutable clip queue."""
+from hashlib import sha256
 import itertools
 import json
 import os
@@ -105,15 +106,55 @@ def export_coverage(scratch, snapshot, clip):
             path.unlink()
 
 
-def recovery(snapshot, clip, scratch, action, amount=None):
+def acceptance_prefix(snapshot, clip):
+    identity = [snapshot[key] for key in ("projectID", "timelineID", "track")]
+    identity += [clip[key] for key in ("id", "node", "label", "sourceFirst", "sourceLast")]
+    identity += [int(clip["start"]), int(clip["end"])]
+    return "face-refinement-gap-v1:" + sha256(json.dumps(identity).encode()).hexdigest() + ":"
+
+
+def review_gaps(snapshot, clip, state, gaps, selected=None):
+    whole_clip = [{"first": clip["sourceFirst"], "last": clip["sourceLast"]}]
+    if state != "partial" or gaps == whole_clip:
+        if selected is not None:
+            raise RuntimeError("Accepting a gap requires verified tracking on part of this clip")
+        return gaps, []
+
+    prefix = acceptance_prefix(snapshot, clip)
+
+    def token(gap):
+        return f"{prefix}{gap['first']}:{gap['last']}"
+
+    if selected is not None:
+        if selected not in gaps:
+            raise RuntimeError("The missing range changed. Verify Repair before accepting a gap")
+        bridge("accept-gap", snapshot["track"], snapshot, clip, prefix=prefix,
+               gap_first=selected["first"], gap_last=selected["last"], token=token(selected))
+
+    markers = bridge("accepted-gaps", snapshot["track"], snapshot, clip, prefix=prefix)
+    recorded = {(int(data[0]), int(data[1]), data[2]) for kind, data in markers if kind == "gap"}
+    accepted = [gap for gap in gaps if (gap["first"], gap["last"], token(gap)) in recorded]
+    if selected is not None and selected not in accepted:
+        raise RuntimeError("Resolve did not return the accepted gap marker")
+    return [gap for gap in gaps if gap not in accepted], accepted
+
+
+def accepted_detail(gaps):
+    ranges = ", ".join(f"{gap['first']}–{gap['last']}" for gap in gaps)
+    return f"Intentionally untracked · source frames {ranges}"
+
+
+def recovery(snapshot, clip, scratch, action, amount=None, end=None):
     if action in ("seek", "step"):
         kind, values = bridge(action, snapshot["track"], snapshot, clip, amount=amount)[0]
         if kind != action:
             raise RuntimeError("Resolve did not confirm the playhead position")
         source_frame, timecode = values
         return {"sourceFrame": int(source_frame), "timecode": timecode}
-    _, gaps = export_coverage(scratch, snapshot, clip)
-    return {"gaps": gaps}
+    state, gaps = export_coverage(scratch, snapshot, clip)
+    selected = {"first": amount, "last": end} if action == "accept" else None
+    gaps, accepted = review_gaps(snapshot, clip, state, gaps, selected)
+    return {"gaps": gaps, "accepted": accepted, "detail": accepted_detail(accepted) if accepted else None}
 
 
 def checkpoint(*, between_clips=False):
@@ -164,6 +205,10 @@ def main(snapshot, scratch):
                 report(scratch, clip, "previouslyTracked", "Verified existing track on every visible source frame")
                 continue
             if state != "empty":
+                gaps, accepted = review_gaps(snapshot, clip, state, gaps)
+                if not gaps:
+                    report(scratch, clip, "trackedWithGaps", accepted_detail(accepted))
+                    continue
                 pause_for_repair(scratch, clip, "Existing track has gaps", gaps)
 
             checkpoint()
@@ -230,8 +275,7 @@ if __name__ == "__main__":
             else:
                 snapshot = json.loads(Path(sys.argv[2]).read_text())
                 clip, = snapshot["clips"]
-                result = recovery(snapshot, clip, Path(sys.argv[3]), sys.argv[4],
-                                  int(sys.argv[5]) if len(sys.argv) > 5 else None)
+                result = recovery(snapshot, clip, Path(sys.argv[3]), sys.argv[4], *map(int, sys.argv[5:]))
             print(json.dumps(result))
         except (RuntimeError, ValueError, OSError, TypeError, zstd.ZstdError, subprocess.SubprocessError) as error:
             sys.exit(str(error))
