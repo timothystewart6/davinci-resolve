@@ -86,8 +86,8 @@ assert(row.first == tonumber(os.getenv('FACE_REFINEMENT_START')) and row.last ==
     'Clip range, source range, or Color node changed since scan')
 
 if action == 'open' then
-    local tc = worklist.openClip(r, timeline, track, layers, row)
-    emit('open', tc)
+    local tc, _, reference = worklist.openClip(r, timeline, track, layers, row)
+    emit('open', tc, first + reference - row.first)
     return
 end
 assert(r:GetCurrentPage() == 'color', 'Resolve left Color')

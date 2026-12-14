@@ -151,7 +151,7 @@ function worklist.openClip(resolveApp, timeline, track, layers, row)
     local active = timeline:GetCurrentVideoItem()
     assert(active and active:GetUniqueId() == row.id,
         'Resolve activated a different clip at the reference frame. Check clip selection or transitions.')
-    return timecode, nodes[1]
+    return timecode, nodes[1], reference
 end
 
 function worklist.report(track, rows)

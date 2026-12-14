@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import CoreGraphics
 import SwiftUI
@@ -158,6 +159,8 @@ struct BatchView: View {
     @State private var scanToken = UUID()
     @State private var gapIndex = 0
     @State private var repairing = false
+    @State private var repairID: String?
+    @State private var showBatchReport = false
 
     private var clips: [BatchClip] { snapshot?.clips ?? [] }
     private var ready: Int { clips.filter { $0.state == .ready }.count }
@@ -166,7 +169,13 @@ struct BatchView: View {
     }
     private var failed: Int { clips.filter { $0.state == .failed }.count }
     private var canRetry: Bool { clips.contains { $0.state == .failed && $0.node != nil } }
-    private var repairClip: BatchClip? { clips.first { $0.state == .needsRepair } }
+    private var reviewClips: [BatchClip] {
+        clips.filter { $0.state == .needsRepair || $0.state == .failed || $0.state == .skipped }
+    }
+    private var repairClip: BatchClip? {
+        let repairs = reviewClips.filter { $0.state == .needsRepair }
+        return repairs.first { $0.id == repairID } ?? repairs.first
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
@@ -196,6 +205,7 @@ struct BatchView: View {
             }
         }
         .onChange(of: repairClip?.id) { _, _ in gapIndex = 0 }
+        .sheet(isPresented: $showBatchReport) { batchReport }
     }
 
     private var header: some View {
@@ -381,7 +391,6 @@ struct BatchView: View {
         snapshot?.clips[index].state = state
         snapshot?.clips[index].detail = detail
         snapshot?.clips[index].gaps = gaps
-        if state != .needsRepair { processed += 1 }
     }
 
     private func backtrack(_ gap: FrameGap, clip: BatchClip) {
@@ -476,18 +485,54 @@ struct BatchView: View {
                 .disabled(stopRequested)
                 .keyboardShortcut(.cancelAction)
             } else {
+                if !reviewClips.isEmpty {
+                    Button("Report (\(reviewClips.count))") { showBatchReport = true }
+                }
                 if canRetry {
                     Button("Retry Failed") { begin(retry: true) }
-                        .disabled(scanning || repairing || repairClip != nil)
+                        .disabled(scanning || repairing)
                 }
                 Spacer()
                 Button(total > 0 && ready > 0 ? "Resume Batch" : "Start Batch Tracking",
                        systemImage: "play.circle") { begin(retry: false) }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(scanning || repairing || repairClip != nil || ready == 0)
+                    .disabled(scanning || repairing || ready == 0)
             }
         }
+    }
+
+    private var batchReport: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Clips to review").font(.headline)
+            List(reviewClips) { clip in
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(clip.timecode) · \(clip.name)").font(.subheadline.bold())
+                        Text("\(clip.state.name) · \(clip.detail)")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if clip.state == .needsRepair {
+                        Button("Repair") {
+                            repairID = clip.id
+                            showBatchReport = false
+                        }
+                    }
+                }
+            }
+            HStack {
+                Button("Copy Report") {
+                    let report = reviewClips.map { "\($0.timecode) \($0.name) · \($0.state.name) · \($0.detail)" }
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(report.joined(separator: "\n"), forType: .string)
+                }
+                Spacer()
+                Button("Done") { showBatchReport = false }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(minWidth: 550, minHeight: 320)
     }
 
     private func append(_ value: String) {
@@ -538,7 +583,7 @@ struct BatchView: View {
     }
 
     private func begin(retry: Bool) {
-        guard !running, !repairing, repairClip == nil, var plan = snapshot, plan.track == selectedTrack else { return }
+        guard !running, !repairing, var plan = snapshot, plan.track == selectedTrack else { return }
         let retryIDs = Set(plan.clips.filter { $0.state == .failed && $0.node != nil }.map(\.id))
         if retry {
             for index in plan.clips.indices where plan.clips[index].state == .failed && plan.clips[index].node != nil {
@@ -572,7 +617,13 @@ struct BatchView: View {
                         while betweenClips && paused && !stopRequested { try? await Task.sleep(for: .milliseconds(150)) }
                         return stopRequested
                     },
-                    show: append,
+                    show: { value in
+                        if value == "Batch complete", !reviewClips.isEmpty {
+                            append("Batch complete · \(reviewClips.count) clips to review")
+                        } else {
+                            append(value)
+                        }
+                    },
                     update: { id, state, detail, gaps in
                         guard let index = snapshot?.clips.firstIndex(where: { $0.id == id }) else { return }
                         snapshot?.clips[index].state = state
@@ -583,7 +634,7 @@ struct BatchView: View {
                             trackSeconds += Date().timeIntervalSince(trackStarted)
                             timedTracks += 1
                         }
-                        if state == .tracked || state == .previouslyTracked || state == .trackedWithGaps || state == .skipped || state == .failed {
+                        if state != .ready && state != .processing {
                             processed += 1
                         }
                         if state != .processing { trackStarted = nil }

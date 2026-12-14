@@ -247,6 +247,28 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
                 switch operation {
                 case "check":
                     break
+                case "verify-face-box":
+                    guard let path = request["path"] as? String, let still = request["still"] as? String,
+                          let left = request["left"] as? Int, let top = request["top"] as? Int,
+                          let right = request["right"] as? Int, let bottom = request["bottom"] as? Int,
+                          right > left, bottom > top else {
+                        throw LabError("Invalid face box")
+                    }
+                    let url = URL(fileURLWithPath: path).standardizedFileURL
+                    let stillURL = URL(fileURLWithPath: still).standardizedFileURL
+                    guard url.deletingLastPathComponent().path == scratch.standardizedFileURL.path,
+                          url.lastPathComponent.hasPrefix("capture-"), url.pathExtension == "jpg",
+                          stillURL.deletingLastPathComponent().path == scratch.standardizedFileURL.path,
+                          stillURL.lastPathComponent.hasPrefix("batch_"), stillURL.pathExtension == "png" else {
+                        throw LabError("Invalid images for face confirmation")
+                    }
+                    let box = CGRect(x: left, y: top, width: right - left, height: bottom - top)
+                    let sample = try faceSample(stillURL)
+                    if sample.count == 1, sample.feature != nil {
+                        response["verified"] = try capturedFaceMatches(url, box: box)
+                    } else {
+                        response["verified"] = false
+                    }
                 case "sample-face":
                     guard backtrackGap != nil, let path = request["path"] as? String else {
                         throw LabError("Face lookup is available only during gap recovery")
@@ -343,6 +365,28 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
         encoded.append(10)
         try input.fileHandleForWriting.write(contentsOf: encoded)
     }
+}
+
+private func capturedFaceMatches(_ url: URL, box: CGRect) throws -> Bool {
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        throw LabError("Could not read the Resolve window capture")
+    }
+    let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+    guard bounds.contains(box), box.width >= 32, box.height >= 32 else { return false }
+    let region = box.insetBy(dx: -box.width * 0.3, dy: -box.height * 0.3).integral.intersection(bounds)
+    guard let crop = image.cropping(to: region) else { return false }
+    let detection = VNDetectFaceRectanglesRequest()
+    try VNImageRequestHandler(cgImage: crop).perform([detection])
+    guard let results = detection.results, results.count == 1, let face = results.first,
+          face.confidence >= 0.65 else { return false }
+    let normalized = face.boundingBox
+    let observed = CGRect(x: region.minX + normalized.minX * region.width,
+                          y: region.minY + (1 - normalized.maxY) * region.height,
+                          width: normalized.width * region.width, height: normalized.height * region.height)
+    let overlap = box.intersection(observed)
+    return box.contains(CGPoint(x: observed.midX, y: observed.midY))
+        && overlap.width * overlap.height >= 0.55 * min(box.width * box.height, observed.width * observed.height)
 }
 
 private func faceSample(_ url: URL) throws -> (count: Int, feature: VNFeaturePrintObservation?) {

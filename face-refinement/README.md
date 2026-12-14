@@ -48,7 +48,11 @@ To update, build to a new path with the same signing identity, quit Batch Face R
 
 ![Batch Face Refinement stopped safely on the Cutaways track with one clip still ready](docs/batch.jpg)
 
-The native app scans the selected track automatically. Choose a track, review the clips, and click **Start Batch Tracking**. The batch checks the stored track on each clip before clicking Detect. Complete tracks show as **Previously tracked**. Partial tracks pause the batch for repair and keep their existing tracking data.
+The native app scans the selected track automatically. Choose a track, review the clips, and click **Start Batch Tracking**. The batch checks the stored track on each clip before clicking Detect. Complete tracks show as **Previously tracked**. The app keeps partial tracks for review and continues to the next clip.
+
+If the first reference frame doesn't show one clear face, the app retries Detect and samples later frames on the same clip, then checks earlier frames. It uses a limited number of samples so one difficult clip can't hold the whole track indefinitely. A clip with no confirmed face or unverifiable controls goes in the end-of-batch **Report** with its timecode and the reason it was left for review.
+
+When the app confirms one face in Resolve's Color viewer and starts the tracking pass, the status changes from **Looking for one clear face** to **Tracking**. **Tracked** means the app has also verified that Resolve stored the track.
 
 - **Pause After Clip** pauses at a clip boundary. **Stop After Clip** prevents further tracking and lets an active track finish verification. Start again to run the remaining ready clips.
 - **Retry Failed** checks eligible failures again. Start with the affected clip's Color settings if the report says it couldn't identify the node or controls.
@@ -62,7 +66,7 @@ Native automation was tested with one Color layer on Resolve Studio 21.2.1.7. It
 
 ### Repair an interrupted track
 
-If Resolve loses the face and leaves missing frames, the app pauses on **Needs repair** after the tracking verification window, which can take up to about three minutes. On a new clip, the app can try Detect up to three times on the same reference frame before trying an alternate frame. It pauses if it still can't confirm one face.
+If Resolve loses the face and leaves missing frames, the app marks the clip **Needs repair** and keeps the partial track once it can verify the tracking pass has settled. The verification window can take up to about three minutes. Open **Report** when the batch finishes to find the clip and jump to its repair controls. If Resolve still appears busy or the tracking data keeps changing, the app pauses before advancing.
 
 1. Wait for Resolve to stop tracking. In Color, select the Face Refinement node listed in the repair panel.
 2. Pick a missing source range. **Go to Gap** jumps to its first frame. **Step Back** and **Step Forward** move one frame at a time from the current Color playhead. Use **Before Gap** or **After Gap** to reach the frame on either side, or move the playhead in Color to a later frame where the intended face is clearly visible.

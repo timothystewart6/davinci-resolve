@@ -114,12 +114,14 @@ def matching_face_edge(image, width, height, edge):
 
 def detected_face(before, after, viewer_right):
     """Check for a single new saturated green box and no new red detection box."""
-    width, height = dimensions(before)
-    require(dimensions(after) == (width, height), "Resolve window size changed during Detect")
+    width, height = dimensions(after)
+    if before is not None:
+        require(dimensions(before) == (width, height), "Resolve window size changed during Detect")
     require(200 < viewer_right < width, "Invalid viewer limit")
     crop = (0, 0, viewer_right, height * 7 // 10)
     width, height = crop[2:]
-    old, new = pixels(before, crop), pixels(after, crop)
+    new = pixels(after, crop)
+    old = pixels(before, crop) if before is not None else bytes(len(new))
     require(len(old) == len(new) == 3 * width * height, "Unexpected viewer image size")
     bars = {0: [], 1: []}
     for y in range(height):
@@ -162,7 +164,8 @@ def detected_face(before, after, viewer_right):
 
     green = clusters(bars[1])
     red = clusters(bars[0])
-    require(not red, "Red detection edges appeared. Face selection is ambiguous.")
+    if before is not None:
+        require(not red, "Red detection edges appeared. Face selection is ambiguous.")
     if len(green) == 1:
         opposite_edges = matching_face_edge(new, width, height, green[0])
         if len(opposite_edges) == 1:
@@ -171,6 +174,10 @@ def detected_face(before, after, viewer_right):
     top, bottom = sorted(green)
     require(bottom[0] - top[0] >= 24 and abs(top[1] - bottom[1]) <= 12
             and abs(top[2] - bottom[2]) <= 12, "Detection edges do not form one face box")
+    if before is None:
+        opposite = matching_face_edge(new, width, height, top)
+        require(len(opposite) == 1 and abs(opposite[0][0] - bottom[0]) <= 8,
+                "The persistent green box does not have four sides")
     return {"top": top[0], "bottom": bottom[0], "left": top[1], "right": top[2]}
 
 
@@ -248,7 +255,7 @@ def verify_opposed_arrows(path, x, y, scale):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image")
-    parser.add_argument("action", choices=("clip-mode", "node", "node-thumbnail", "detect", "face",
+    parser.add_argument("action", choices=("clip-mode", "node", "node-thumbnail", "detect", "face", "face-box",
                                            "track-both", "track-reverse"))
     parser.add_argument("--label")
     parser.add_argument("--before")
@@ -257,22 +264,26 @@ def main():
     try:
         if args.action == "clip-mode":
             width, height = dimensions(args.image)
-            headings = [(label, box) for label, box in ocr(args.image)
-                        if width * 0.60 < box.center[0] < width * 0.90 and box.top < height * 0.055]
+            region = (int(width * 0.60), 0, int(width * 0.30), int(height * 0.055))
+            headings = list(ocr(args.image, region))
             box = one(headings, lambda label: label in ("clip", "clip v"), "Color graph Clip mode heading")
             result = {"viewer_right": box.center[0]}
-        elif args.action == "face":
-            result = detected_face(args.before, args.image, args.viewer_right)
+        elif args.action in ("face", "face-box"):
+            if args.action == "face":
+                require(args.before is not None, "Missing pre-detection capture")
+            result = detected_face(args.before if args.action == "face" else None, args.image, args.viewer_right)
         elif args.action in ("node", "node-thumbnail"):
             box = one(ocr(args.image), lambda label: label == words(args.label), "visible target node label")
             x, _ = box.center
             inset = 3 if args.action == "node-thumbnail" else 6
             result = {"x": x, "y": box.top + inset * box.height, "viewer_right": x}
         else:
-            header = one(ocr(args.image),
+            width, height = dimensions(args.image)
+            header_left = int(width * 0.84)
+            header_panel = (header_left, 0, width - header_left, int(height * 0.13))
+            header = one(ocr(args.image, header_panel),
                          lambda label: re.fullmatch(r"a[il]facerefinement", label.replace(" ", "")),
                          "Face Refinement settings header")
-            width, height = dimensions(args.image)
             x = max(0, header.left - 18 * header.height)
             y = max(0, header.top - 2 * header.height)
             crop = x, y, min(width - x, 55 * header.height), min(height - y, 16 * header.height)
