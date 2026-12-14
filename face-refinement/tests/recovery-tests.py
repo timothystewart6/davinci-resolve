@@ -1,9 +1,11 @@
+from contextlib import nullcontext
 from pathlib import Path
 import runpy
 import unittest
 from unittest.mock import Mock, patch
 
 batch = runpy.run_path(str(Path(__file__).resolve().parents[1] / "macos" / "run-batch.py"))
+image_probe = runpy.run_path(str(Path(__file__).resolve().parents[1] / "macos" / "locate-ui.py"))
 
 
 class RecoveryTests(unittest.TestCase):
@@ -98,6 +100,76 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in ask.call_args_list], ["click", "click"])
         self.assertEqual(report.call_args.args[2], "needsRepair")
         self.assertEqual(report.call_args.args[4], missing)
+
+    def test_backward_recovery_verifies_new_coverage_and_leaves_remaining_gap_for_review(self):
+        gap = {"first": 64, "last": 117}
+        remaining = [{"first": 64, "last": 90}]
+        recover = Mock(return_value={"timecode": "01:00:17:09"})
+        report = Mock()
+
+        def ask(operation, **options):
+            if operation == "sample-face":
+                return {"faces": 1, "usable": True, "match": not options["reference"]}
+            return {}
+
+        def until(deadline, check, *, allow_busy_resolve=False):
+            if allow_busy_resolve:
+                with self.assertRaisesRegex(RuntimeError, "settle"):
+                    check()
+            return check()
+
+        ask, locate = Mock(side_effect=ask), Mock(return_value={"x": 10, "y": 20, "viewer_right": 100})
+        with patch.dict(batch["backtrack"].__globals__, {
+            "bridge": Mock(),
+            "recovery": recover,
+            "export_coverage": Mock(side_effect=[("partial", [gap]), ("partial", remaining), ("partial", remaining)]),
+            "export_grade": lambda *args: nullcontext(Path("sample.drx")),
+            "review_gaps": lambda snapshot, clip, state, gaps: (gaps, []),
+            "ask": ask,
+            "until": until,
+            "shot": Mock(),
+            "locate": locate,
+            "report": report,
+        }):
+            batch["backtrack"](self.snapshot, self.clip, Path("."), gap)
+        self.assertEqual([call.args[-1] for call in recover.call_args_list], [55, 59, 117, 114, 117, 117])
+        self.assertIn("track-reverse", [call.args[1] for call in locate.call_args_list])
+        self.assertEqual(report.call_args.args[2], "needsRepair")
+        self.assertEqual(report.call_args.args[4], remaining)
+        self.assertEqual([call.args[0] for call in ask.call_args_list].count("click"), 2)
+
+    def test_backward_recovery_stops_on_multiple_faces_before_posting_input(self):
+        gap = {"first": 64, "last": 117}
+        ask = Mock(return_value={"faces": 2})
+        with patch.dict(batch["backtrack"].__globals__, {
+            "bridge": Mock(),
+            "recovery": Mock(return_value={"timecode": "01:00:14:19"}),
+            "export_coverage": Mock(return_value=("partial", [gap])),
+            "export_grade": lambda *args: nullcontext(Path("sample.drx")),
+            "review_gaps": lambda snapshot, clip, state, gaps: (gaps, []),
+            "ask": ask,
+            "until": lambda deadline, check: check(),
+        }):
+            with self.assertRaisesRegex(RuntimeError, "Multiple faces"):
+                batch["backtrack"](self.snapshot, self.clip, Path("."), gap)
+        self.assertEqual([call.args[0] for call in ask.call_args_list], ["check", "check", "sample-face"])
+
+    def test_reverse_glyph_requires_a_left_pointing_triangle(self):
+        def patch_pixels(reverse):
+            values = []
+            for y in range(27):
+                for x in range(27):
+                    column = x - 8 if reverse else 18 - x
+                    bright = 0 <= column <= 10 and abs(y - 13) <= column * 0.6
+                    values.extend([157 if bright else 44] * 3)
+            return bytes(values)
+
+        check = image_probe["verify_direction_triangle"]
+        with patch.dict(check.__globals__, {"pixels": Mock(return_value=patch_pixels(True))}):
+            check(Path("panel.jpg"), 13, 13, 1, True)
+        with patch.dict(check.__globals__, {"pixels": Mock(return_value=patch_pixels(False))}):
+            with self.assertRaisesRegex(ValueError, "expected direction"):
+                check(Path("panel.jpg"), 13, 13, 1, True)
 
 
 if __name__ == "__main__":

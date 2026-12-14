@@ -1,4 +1,5 @@
 """Read Resolve's selected track and process a reviewed, immutable clip queue."""
+from contextlib import contextmanager
 from hashlib import sha256
 import itertools
 import json
@@ -88,7 +89,8 @@ def coverage(path, clip):
     return inspect_coverage(path, clip)[0]
 
 
-def export_coverage(scratch, snapshot, clip):
+@contextmanager
+def export_grade(scratch, snapshot, clip):
     prefix = f"batch_{next(COUNTER)}"
     try:
         try:
@@ -100,10 +102,15 @@ def export_coverage(scratch, snapshot, clip):
         paths = list(scratch.glob(f"{prefix}_*.drx"))
         if len(paths) != 1:
             raise RuntimeError("Expected one exported Color grade")
-        return inspect_coverage(paths[0], clip)
+        yield paths[0]
     finally:
         for path in scratch.glob(f"{prefix}_*"):
             path.unlink()
+
+
+def export_coverage(scratch, snapshot, clip):
+    with export_grade(scratch, snapshot, clip) as path:
+        return inspect_coverage(path, clip)
 
 
 def acceptance_prefix(snapshot, clip):
@@ -181,6 +188,109 @@ def report(scratch, clip, state, detail, gaps=None):
 def pause_for_repair(scratch, clip, detail, gaps):
     report(scratch, clip, "needsRepair", detail, gaps)
     raise RecoveryNeeded(detail)
+
+
+def backtrack(snapshot, clip, scratch, gap):
+    def export():
+        return export_coverage(scratch, snapshot, clip)
+
+    def guard(tc):
+        bridge("guard", snapshot["track"], snapshot, clip, timecode=tc)
+
+    def sample(frame, reference=False):
+        ask("check")
+        tc = recovery(snapshot, clip, scratch, "seek", frame)["timecode"]
+
+        def sample_still():
+            guard(tc)
+            with export_grade(scratch, snapshot, clip) as path:
+                return ask("sample-face", path=str(path.with_suffix(".png")), reference=reference)
+
+        observation = until(time.monotonic() + 5, sample_still)
+        if observation["faces"] > 1:
+            raise RuntimeError(f"Multiple faces at source frame {frame}. Choose the intended face in Color")
+        return observation
+
+    ask("check")
+    bridge("open", snapshot["track"], snapshot, clip)
+    state, raw_gaps = until(time.monotonic() + 12, export)
+    gaps, _ = review_gaps(snapshot, clip, state, raw_gaps)
+    if gap not in gaps:
+        raise RuntimeError("The selected gap changed. Verify Repair to refresh the missing ranges")
+    first, last = gap["first"], gap["last"]
+    anchors = (first - 9, first - 5)
+    if anchors[0] < clip["sourceFirst"] or any(
+        other["first"] < first and other["last"] >= anchors[0] for other in raw_gaps
+    ):
+        raise RuntimeError("A tracked reference section before the gap is required")
+    if last - first < 3:
+        raise RuntimeError("Use the frame step controls to repair this short gap in Color")
+    for anchor in anchors:
+        if not sample(anchor, reference=True).get("usable"):
+            raise RuntimeError(f"Could not confirm a consistent reference face at source frame {anchor}")
+
+    ask("log", message="Looking for the same face after it leaves view")
+    stride = max(4, (last - first + 15) // 16)
+    for candidate in range(last, first + 2, -stride):
+        if sample(candidate).get("match") and sample(candidate - 3).get("match"):
+            break
+    else:
+        raise RuntimeError("No confident match in the sampled frames. Choose a reference frame in Color")
+
+    if not sample(candidate).get("match"):
+        raise RuntimeError("The face match could not be confirmed again")
+    tc = recovery(snapshot, clip, scratch, "seek", candidate)["timecode"]
+    before = shot()
+    mode = locate(before, "clip-mode")
+    try:
+        detect = locate(before, "detect")
+    except RuntimeError:
+        if not clip["label"].strip():
+            raise RuntimeError(f"Select Color node {clip['node']:02d} before retrying") from None
+        node = locate(before, "node-thumbnail", "--label", clip["label"])
+        guard(tc)
+        ask("click", x=node["x"], y=node["y"])
+        before = shot()
+        locate(before, "clip-mode")
+        detect = locate(before, "detect")
+    guard(tc)
+    ask("log", message=f"Matched source frame {candidate} · checking Resolve's face selection")
+    ask("click", **detect)
+
+    def selected_face():
+        after = shot()
+        locate(after, "face", "--before", before, "--viewer-right", str(mode["viewer_right"]))
+        return after
+
+    confirmed = until(time.monotonic() + 20, selected_face)
+    guard(tc)
+    ask("log", message="Face selection confirmed · checking the reverse tracking control")
+    reverse = locate(confirmed, "track-reverse")
+    guard(tc)
+    ask("click", **reverse)
+    ask("log", message=f"Tracking backward from source frame {candidate} · checking the result")
+
+    previous = None
+
+    def observed():
+        nonlocal previous
+        state, remaining = export()
+        if state == "empty" or any(item["first"] <= candidate - 1 <= item["last"] for item in remaining):
+            raise RuntimeError("Resolve has not verified new tracking into the selected gap")
+        if remaining != previous:
+            previous = remaining
+            raise RuntimeError("Waiting for tracking coverage to settle")
+        return state, remaining
+
+    state, remaining = until(time.monotonic() + 180, observed, allow_busy_resolve=True)
+    unresolved, accepted = review_gaps(snapshot, clip, state, remaining)
+    if unresolved:
+        report(scratch, clip, "needsRepair", f"Tracked backward from source frame {candidate}. Review remaining gaps", unresolved)
+    elif accepted:
+        report(scratch, clip, "trackedWithGaps", accepted_detail(accepted))
+    else:
+        report(scratch, clip, "tracked", "Verified repaired track on all visible frames")
+    ask("log", message="Backward tracking verified. Review the result before resuming.")
 
 
 def main(snapshot, scratch):
@@ -281,7 +391,14 @@ if __name__ == "__main__":
             sys.exit(str(error))
     else:
         try:
-            main(json.loads(Path(sys.argv[2]).read_text()), Path(sys.argv[3]))
+            snapshot = json.loads(Path(sys.argv[2]).read_text())
+            scratch = Path(sys.argv[3])
+            if sys.argv[1] == "backtrack":
+                clip, = snapshot["clips"]
+                first, last = map(int, sys.argv[4:])
+                backtrack(snapshot, clip, scratch, {"first": first, "last": last})
+            else:
+                main(snapshot, scratch)
         except Stopped:
             ask("log", message="Stopped safely")
         except RecoveryNeeded:

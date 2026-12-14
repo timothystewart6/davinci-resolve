@@ -5,6 +5,7 @@ import ImageIO
 import ScreenCaptureKit
 import SwiftUI
 import UniformTypeIdentifiers
+import Vision
 
 private let resolveID = "com.blackmagic-design.DaVinciResolve"
 
@@ -117,7 +118,7 @@ private func verifyResolveWindow(root: AXUIElement, project: String) throws {
 }
 
 @MainActor
-func runBatch(snapshot: BatchSnapshot, checkpoint: (Bool) async -> Bool,
+func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint: (Bool) async -> Bool,
               show: (String) -> Void, update: (String, ClipState, String, [FrameGap]?) -> Void) async throws {
     guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else {
         throw LabError(permissionSummary())
@@ -153,7 +154,10 @@ func runBatch(snapshot: BatchSnapshot, checkpoint: (Bool) async -> Bool,
         "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolvePython")
     let plan = scratch.appendingPathComponent("queue.json")
     try JSONEncoder().encode(snapshot).write(to: plan)
-    process.arguments = [root + "/macos/run-batch.py", "run", plan.path, scratch.path]
+    process.arguments = [root + "/macos/run-batch.py", backtrackGap == nil ? "run" : "backtrack", plan.path, scratch.path]
+    if let gap = backtrackGap {
+        process.arguments?.append(contentsOf: [String(gap.first), String(gap.last)])
+    }
     var env = ProcessInfo.processInfo.environment
     env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
     if let glyph = Bundle.main.url(forResource: "TrackGlyph", withExtension: "json") {
@@ -175,6 +179,7 @@ func runBatch(snapshot: BatchSnapshot, checkpoint: (Bool) async -> Bool,
     var capturedWindow: CGWindowID?
     var pixelSize: CGSize?
     var captures = 0
+    var faceReferences: [VNFeaturePrintObservation] = []
     for try await line in output.fileHandleForReading.bytes.lines {
         var response: [String: Any] = [:]
         do {
@@ -199,6 +204,31 @@ func runBatch(snapshot: BatchSnapshot, checkpoint: (Bool) async -> Bool,
                 switch operation {
                 case "check":
                     break
+                case "sample-face":
+                    guard backtrackGap != nil, let path = request["path"] as? String else {
+                        throw LabError("Face lookup is available only during gap recovery")
+                    }
+                    let url = URL(fileURLWithPath: path).standardizedFileURL
+                    guard url.deletingLastPathComponent().path == scratch.standardizedFileURL.path,
+                          url.pathExtension == "png" else {
+                        throw LabError("Invalid private face sample")
+                    }
+                    let sample = try faceSample(url)
+                    response["faces"] = sample.count
+                    if let feature = sample.feature {
+                        var distances: [Float] = []
+                        for reference in faceReferences {
+                            var distance: Float = 0
+                            try feature.computeDistance(&distance, to: reference)
+                            distances.append(distance)
+                        }
+                        let similar = distances.allSatisfy { $0 <= 0.16 }
+                        if request["reference"] as? Bool == true, similar {
+                            faceReferences.append(feature)
+                            response["usable"] = true
+                        }
+                        response["match"] = distances.count == 2 && similar
+                    }
                 case "capture":
                     let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
                     let windows = content.windows.filter {
@@ -227,14 +257,21 @@ func runBatch(snapshot: BatchSnapshot, checkpoint: (Bool) async -> Bool,
                     pixelSize = CGSize(width: image.width, height: image.height)
                     response["path"] = path.path
                 case "click", "hover":
+                    for _ in 0..<4 where NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
+                        try await Task.sleep(for: .milliseconds(100))
+                    }
+                    if NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
+                        let owner = NSWorkspace.shared.frontmostApplication?.localizedName ?? "no active app"
+                        throw LabError("Resolve lost focus before input (\(owner))")
+                    }
+                    try verifyResolveWindow(root: ax, project: snapshot.project)
                     guard let frame = screenFrame, let size = pixelSize, let windowID = capturedWindow,
                           let current = (CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]])?.first,
                           let bounds = current[kCGWindowBounds as String] as? [String: Any],
                           CGRect(dictionaryRepresentation: bounds as CFDictionary) == frame,
                           let x = request["x"] as? Double, let y = request["y"] as? Double,
-                          x > 0, y > 0, x < size.width, y < size.height,
-                          NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
-                        throw LabError("Resolve moved, resized, or lost focus before input")
+                          x > 0, y > 0, x < size.width, y < size.height else {
+                        throw LabError("Resolve's window geometry changed before input")
                     }
                     let point = CGPoint(x: frame.minX + x * frame.width / size.width,
                                         y: frame.minY + y * frame.height / size.height)
@@ -245,6 +282,9 @@ func runBatch(snapshot: BatchSnapshot, checkpoint: (Bool) async -> Bool,
                     var pid: pid_t = 0
                     guard AXUIElementGetPid(element, &pid) == .success, pid == app.processIdentifier else {
                         throw LabError("Resolve's input target is obstructed by another window")
+                    }
+                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
+                        throw LabError("Resolve lost focus while checking the input target")
                     }
                     let types: [CGEventType] = operation == "hover" ? [.mouseMoved] : [.leftMouseDown, .leftMouseUp]
                     for type in types {
@@ -263,4 +303,29 @@ func runBatch(snapshot: BatchSnapshot, checkpoint: (Bool) async -> Bool,
         encoded.append(10)
         try input.fileHandleForWriting.write(contentsOf: encoded)
     }
+}
+
+private func faceSample(_ url: URL) throws -> (count: Int, feature: VNFeaturePrintObservation?) {
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        throw LabError("Could not read the rendered Color frame")
+    }
+    let request = VNDetectFaceRectanglesRequest()
+    try VNImageRequestHandler(cgImage: image).perform([request])
+    let faces = request.results ?? []
+    guard faces.count == 1, let face = faces.first, face.confidence >= 0.65 else {
+        return (faces.count, nil)
+    }
+    let box = face.boundingBox
+    let width = CGFloat(image.width)
+    let height = CGFloat(image.height)
+    let crop = CGRect(x: box.minX * width, y: (1 - box.maxY) * height,
+                      width: box.width * width, height: box.height * height).integral
+    guard crop.width >= 64, crop.height >= 64,
+          CGRect(x: 0, y: 0, width: width, height: height).contains(crop),
+          let faceImage = image.cropping(to: crop) else { return (faces.count, nil) }
+    let fingerprint = VNGenerateImageFeaturePrintRequest()
+    fingerprint.revision = VNGenerateImageFeaturePrintRequestRevision2
+    try VNImageRequestHandler(cgImage: faceImage).perform([fingerprint])
+    return (faces.count, fingerprint.results?.first)
 }

@@ -185,10 +185,38 @@ def track_glyph(path, point, calibration):
     return {"x": left + col + radius, "y": top + row + radius}
 
 
+def verify_direction_triangle(path, x, y, scale, reverse):
+    radius = max(9, round(13 * scale))
+    width = 2 * radius + 1
+    patch = pixels(path, (x - radius, y - radius, width, width))
+    levels = [sum(patch[i:i + 3]) // 3 for i in range(0, len(patch), 3)]
+    require(len(levels) == width * width, "Tracking-direction controls are clipped")
+    background = sorted(levels)[len(levels) // 2]
+    points = [(i % width, i // width) for i, value in enumerate(levels) if value >= background + 34]
+    require(bool(points), "Tracking-direction triangle is missing")
+    left, right = min(p[0] for p in points), max(p[0] for p in points)
+    top, bottom = min(p[1] for p in points), max(p[1] for p in points)
+    require(7 * scale <= right - left <= 16 * scale and 8 * scale <= bottom - top <= 19 * scale,
+            "Tracking-direction glyph differs from a single triangle")
+    span = max(1, (right - left + 1) // 3)
+    tip = [(a, b) for a, b in points if a < left + span] if reverse else [
+        (a, b) for a, b in points if a > right - span
+    ]
+    base = [(a, b) for a, b in points if a > right - span] if reverse else [
+        (a, b) for a, b in points if a < left + span
+    ]
+    require(len(tip) > 0 and len(base) > len(tip) * 1.6 and
+            max(p[1] for p in base) - min(p[1] for p in base) >= 0.75 * (bottom - top) and
+            max(p[1] for p in tip) - min(p[1] for p in tip) <= 0.65 * (bottom - top) and
+            abs(sum(p[1] for p in tip) / len(tip) - (top + bottom) / 2) <= 2 * scale,
+            "Tracking-direction glyph does not point in the expected direction")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image")
-    parser.add_argument("action", choices=("clip-mode", "node", "detect", "face", "track-candidate", "track-glyph", "tooltip"))
+    parser.add_argument("action", choices=("clip-mode", "node", "node-thumbnail", "detect", "face", "track-candidate", "track-glyph",
+                                           "tooltip", "track-reverse"))
     parser.add_argument("--label")
     parser.add_argument("--before")
     parser.add_argument("--viewer-right", type=int)
@@ -203,10 +231,11 @@ def main():
             result = {"viewer_right": box.center[0]}
         elif args.action == "face":
             result = detected_face(args.before, args.image, args.viewer_right)
-        elif args.action == "node":
+        elif args.action in ("node", "node-thumbnail"):
             box = one(ocr(args.image), lambda label: label == words(args.label), "visible target node label")
             x, _ = box.center
-            result = {"x": x, "y": box.top + 6 * box.height, "viewer_right": x}
+            inset = 3 if args.action == "node-thumbnail" else 6
+            result = {"x": x, "y": box.top + inset * box.height, "viewer_right": x}
         elif args.action == "tooltip":
             one(ocr(args.image), lambda label: label == "track forward then reverse", "tracking tooltip")
             result = {"verified": True}
@@ -231,6 +260,12 @@ def main():
             if args.action in ("track-candidate", "track-glyph"):
                 x += int(header.height * 0.6)
                 y += int(header.height * 2.7)
+            if args.action == "track-reverse":
+                label_width = detect.right - detect.left
+                y += int(header.height * 2.7)
+                verify_direction_triangle(args.image, x + round(label_width * 0.65), y, label_width / 121, False)
+                x -= round(label_width * 0.85)
+                verify_direction_triangle(args.image, x, y, label_width / 121, True)
             if args.action == "track-glyph":
                 require(args.calibration is not None, "A local tracking-glyph calibration is required")
             result = (track_glyph(args.image, (x, y), json.loads(args.calibration.read_text()))

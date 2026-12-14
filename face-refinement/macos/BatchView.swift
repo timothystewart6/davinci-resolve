@@ -347,9 +347,14 @@ struct BatchView: View {
                     Button("After Gap") { repair(.seek(gap.last + 1), clip: clip) }
                         .disabled(gap.last >= (clip.sourceLast ?? gap.last))
                 }
-                Button("Mark \(gap.first)–\(gap.last) Intentionally Untracked") { repair(.accept(gap), clip: clip) }
-                    .disabled(gap.first == clip.sourceFirst && gap.last == clip.sourceLast)
-                    .help("Save this missing range as a timeline marker. Existing landmarks stay in place.")
+                HStack {
+                    Button("Find Face and Track Backward") { backtrack(gap, clip: clip) }
+                        .disabled(gap.first - 9 < (clip.sourceFirst ?? gap.first) || gap.last - gap.first < 3)
+                        .help("Find one matching face in this gap and track backward in Resolve. Review the result before resuming.")
+                    Button("Mark \(gap.first)–\(gap.last) Intentionally Untracked") { repair(.accept(gap), clip: clip) }
+                        .disabled(gap.first == clip.sourceFirst && gap.last == clip.sourceLast)
+                        .help("Save this missing range as a timeline marker. Existing landmarks stay in place.")
+                }
             } else {
                 Text("Coverage is unverified. Check the track on the intended clip in Color.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -377,6 +382,25 @@ struct BatchView: View {
         snapshot?.clips[index].detail = detail
         snapshot?.clips[index].gaps = gaps
         if state != .needsRepair { processed += 1 }
+    }
+
+    private func backtrack(_ gap: FrameGap, clip: BatchClip) {
+        guard !running, !repairing, var plan = snapshot else { return }
+        plan.clips = [clip]
+        repairing = true
+        append("Checking tracked reference frames")
+        Task {
+            defer { repairing = false }
+            do {
+                try await runBatch(snapshot: plan, backtrackGap: gap, checkpoint: { _ in false },
+                                   show: append, update: { id, state, detail, gaps in
+                    gapIndex = 0
+                    updateRepair(id, state: state, detail: detail, gaps: gaps)
+                })
+            } catch {
+                append(error.localizedDescription)
+            }
+        }
     }
 
     private func repair(_ action: RepairAction, clip: BatchClip) {

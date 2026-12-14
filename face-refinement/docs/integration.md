@@ -107,3 +107,13 @@ The signed build 10 test reopened the same duplicate on V2. **Mark 64–90 Inten
 The worker checks an accepted range against fresh DRX data. The marker's position, duration, and custom data must match the exact missing range on the same project, timeline, clip, track, node, and clip bounds. A different marker at the same start is preserved. A completely untracked clip cannot be accepted this way.
 
 After saving and fully restarting Resolve, a fresh export confirmed the two tracked sections, the accepted marker, and the 37 records on the next clip. All 91 landmark records and Face Refinement parameters of the accepted clip matched the export from before acceptance. A fresh batch scan and verification on the reopened project recognized the accepted range and the following clip's existing track.
+
+### Finding the face again
+
+**Find Face and Track Backward** operates on one gap at a time. It compares two rendered, tracked reference frames before the gap with samples in the missing range. It requires a single face in each reference and two nearby matching frames before using a late frame as the reverse-tracking starting point. macOS Vision compares face crops locally. Strong pose changes, multiple faces, or short reappearances between sampled frames may require manual repair.
+
+The app checks for one new face box in Resolve and confirms the left-pointing tracking control before sending reverse input. This uses the verified English Color panel and the expected pair of direction glyphs. The app then checks saved landmarks and waits for review. The app leaves the next clip and the acceptance markers alone. Resolve's reverse pass can update earlier landmark positions.
+
+The signed build 16 test used the same duplicate timeline and a fresh V3 copy of the face-exit clip. A forward-then-reverse pass started in Resolve produced the initial 0–63 track. From the repair panel, the app compared tracked source frames 55 and 59 with source frames 114 and 117, selected 117, and ran Detect and Track Reverse without manual tracking input. It paused on the remaining 64–90 gap with **Resume Batch** disabled. An independent export confirmed tracks on 0–63 and 91–117 and zero records on the next V3 clip. The project was saved with the gap pending review. The earlier accepted V2 test was kept intact.
+
+Trials during other desktop activity stopped before input when Resolve lost focus. The live retry completed while Resolve stayed in the foreground. Regression tests also check the rejection of multiple faces and a glyph pointing in the wrong direction.
