@@ -31,15 +31,22 @@ def bridge(action, track=None, context=None, clip=None, **arguments):
         env.update(CLIP_ID=clip["id"], START=str(clip["start"]), END=str(clip["end"]),
                    NODE=str(clip["node"]), LABEL=clip["label"], SOURCE_FIRST=str(clip["sourceFirst"]),
                    SOURCE_LAST=str(clip["sourceLast"]))
-    call = subprocess.run([FUSCRIPT, "-l", "lua", BRIDGE], capture_output=True, text=True, timeout=20,
-                          env=os.environ | {f"FACE_REFINEMENT_{key}": value for key, value in env.items()})
-    rows = [line.split("|") for line in call.stdout.splitlines() if line.startswith("BATCH|")]
-    if call.returncode or not rows:
-        issue = next((line.partition("batch-bridge.lua:")[2].partition(": ")[2]
+    # A missing reply can occur while Color is switching clips. Only retry
+    # the read-only guard, and only when Resolve returned no explicit error.
+    attempts = 3 if action == "guard" else 1
+    for attempt in range(attempts):
+        call = subprocess.run([FUSCRIPT, "-l", "lua", BRIDGE], capture_output=True, text=True, timeout=20,
+                              env=os.environ | {f"FACE_REFINEMENT_{key}": value for key, value in env.items()})
+        rows = [line.split("|") for line in call.stdout.splitlines() if line.startswith("BATCH|")]
+        if not call.returncode and rows:
+            return [(row[1], [bytes.fromhex(value).decode() for value in row[2:]]) for row in rows]
+        issue = next((line.partition(script)[2].partition(": ")[2]
                       for line in (call.stderr + "\n" + call.stdout).splitlines()
-                      if "batch-bridge.lua:" in line), "")
-        raise RuntimeError(issue or f"Resolve did not complete {action}")
-    return [(row[1], [bytes.fromhex(value).decode() for value in row[2:]]) for row in rows]
+                      for script in ("batch-bridge.lua:", "Face Refinement Worklist.lua:")
+                      if script in line), "")
+        if issue or attempt + 1 == attempts or rows:
+            raise RuntimeError(issue or f"Resolve did not complete {action}")
+        time.sleep(0.25)
 
 
 def scan(track):
@@ -362,7 +369,8 @@ def start_clip_tracking(snapshot, clip, scratch):
         report(scratch, clip, "processing", "Checking the existing track")
         try:
             tc = bridge("open", track, snapshot, clip)[0][1][0]
-            state, gaps = until(time.monotonic() + 12, lambda: export_coverage(scratch, snapshot, clip))
+            state, gaps = until(time.monotonic() + 12, lambda: export_coverage(scratch, snapshot, clip),
+                                allow_busy_resolve=True)
             if state == "verified":
                 report(scratch, clip, "previouslyTracked", "Verified existing track on every visible source frame")
                 return False

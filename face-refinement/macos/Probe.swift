@@ -96,6 +96,9 @@ struct LabError: LocalizedError {
 }
 
 private struct ResolveFocusLost: Error {}
+private struct ResolveWindowUnfocused: LocalizedError {
+    let errorDescription: String? = "Resolve has no focused project window"
+}
 
 func verifyResolveWindow(project: String) throws {
     guard AXIsProcessTrusted(),
@@ -110,7 +113,7 @@ func verifyResolveWindow(project: String) throws {
 private func verifyResolveWindow(root: AXUIElement, project: String) throws {
     guard let focused = attribute(root, kAXFocusedWindowAttribute),
           CFGetTypeID(focused) == AXUIElementGetTypeID() else {
-        throw LabError("Resolve has no focused project window")
+        throw ResolveWindowUnfocused()
     }
     let window = unsafeBitCast(focused, to: AXUIElement.self)
     guard attribute(window, kAXTitleAttribute) as? String == project,
@@ -202,22 +205,45 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
             } else if operation == "checkpoint" {
                 response["stop"] = await checkpoint(request["betweenClips"] as? Bool == true)
             } else if operation == "wait-for-focus" {
-                if !resolveIsFrontmost() {
-                    show("Paused · Bring Resolve to the foreground to continue")
-                    while !resolveIsFrontmost() {
-                        guard !app.isTerminated else { throw LabError("Resolve closed while the batch was paused") }
-                        if await checkpoint(false) {
-                            response["stop"] = true
-                            break
-                        }
-                        try await Task.sleep(for: .milliseconds(250))
+                var deadline = ContinuousClock.now + .seconds(10)
+                var waitingForForeground = false
+                var waitingForWindow = false
+                while true {
+                    guard !app.isTerminated else { throw LabError("Resolve closed while the batch was paused") }
+                    if await checkpoint(false) {
+                        response["stop"] = true
+                        break
                     }
+                    if resolveIsFrontmost() {
+                        do {
+                            try verifyResolveWindow(root: ax, project: snapshot.project)
+                            break
+                        } catch is ResolveWindowUnfocused {
+                            guard ContinuousClock.now < deadline else { throw ResolveWindowUnfocused() }
+                            if !waitingForWindow {
+                                show("Waiting for the Resolve project window")
+                                waitingForWindow = true
+                            }
+                        }
+                    } else {
+                        deadline = ContinuousClock.now + .seconds(10)
+                        if !waitingForForeground {
+                            show("Paused · Bring Resolve to the foreground to continue")
+                            waitingForForeground = true
+                        }
+                    }
+                    try await Task.sleep(for: .milliseconds(250))
                 }
             } else {
-                if backtrackGap == nil, (operation == "capture" || operation == "click"), !resolveIsFrontmost() {
+                let preparingInput = backtrackGap == nil && (operation == "capture" || operation == "click")
+                if preparingInput, !resolveIsFrontmost() {
                     throw ResolveFocusLost()
                 }
-                try verifyResolveWindow(root: ax, project: snapshot.project)
+                do {
+                    try verifyResolveWindow(root: ax, project: snapshot.project)
+                } catch is ResolveWindowUnfocused where preparingInput {
+                    throw ResolveFocusLost()
+                }
                 switch operation {
                 case "check":
                     break

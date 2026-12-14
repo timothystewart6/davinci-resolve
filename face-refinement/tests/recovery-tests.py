@@ -1,6 +1,7 @@
 from contextlib import nullcontext
 from pathlib import Path
 import runpy
+from subprocess import CompletedProcess
 import unittest
 from unittest.mock import Mock, patch
 
@@ -142,7 +143,7 @@ class RecoveryTests(unittest.TestCase):
         with patch.dict(prepare.__globals__, {
             "ask": ask, "bridge": bridge, "export_coverage": export, "locate": locate,
             "find_reference_face": Mock(side_effect=[("01:00:00:17", "old.jpg"), ("01:00:01:03", "fresh.jpg")]),
-            "checkpoint": Mock(), "report": Mock(), "until": lambda deadline, check: check(),
+            "checkpoint": Mock(), "report": Mock(), "until": lambda deadline, check, **options: check(),
         }):
             self.assertTrue(prepare(self.snapshot, self.clip, Path(".")))
         self.assertEqual(export.call_count, 2)
@@ -157,6 +158,30 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaises(batch["Stopped"]):
                 prepare(self.snapshot, self.clip, Path("."))
         bridge.assert_not_called()
+
+    def test_bridge_retries_only_a_guard_with_no_reply(self):
+        bridge = batch["bridge"]
+        globals_ = bridge.__globals__
+        empty = CompletedProcess([], 0, "", "")
+        success = CompletedProcess([], 0, "BATCH|ok\n", "")
+        mismatch = CompletedProcess([], 0, "", "batch-bridge.lua:159: Resolve left the reference frame")
+        with patch.object(globals_["subprocess"], "run", side_effect=[empty, success]) as run, \
+                patch.object(globals_["time"], "sleep"):
+            self.assertEqual(bridge("guard"), [("ok", [])])
+            self.assertEqual(run.call_count, 2)
+        with patch.object(globals_["subprocess"], "run", return_value=mismatch) as run:
+            with self.assertRaisesRegex(RuntimeError, "left the reference frame"):
+                bridge("guard")
+            run.assert_called_once()
+        with patch.object(globals_["subprocess"], "run", return_value=empty) as run:
+            with self.assertRaisesRegex(RuntimeError, "did not complete export"):
+                bridge("export")
+            run.assert_called_once()
+        covered = CompletedProcess([], 0, "Face Refinement Worklist.lua:131: Higher video tracks cover the entire clip.", "")
+        with patch.object(globals_["subprocess"], "run", return_value=covered) as run:
+            with self.assertRaisesRegex(RuntimeError, "^Higher video tracks cover"):
+                bridge("seek")
+            run.assert_called_once()
 
     def test_backward_recovery_verifies_new_coverage_and_leaves_remaining_gap_for_review(self):
         gap = {"first": 64, "last": 117}

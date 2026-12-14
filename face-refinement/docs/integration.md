@@ -151,3 +151,11 @@ A locally bounded Resolve Studio 21.2.1.7 run tested three initially untracked c
 On Resolve Studio 21.2.1.7, a read-only test on two verified clips switched focus to Finder after checking the first clip. The batch showed its foreground pause, kept the second clip ready, and completed after Resolve returned to the foreground. Both clips were reported as previously tracked. No tracking input was sent.
 
 Tests simulate a foreground change after the batch has located the tracking button. The next attempt reopens the same clip, rechecks coverage, and locates the control on a fresh image. A stop request while waiting returns before opening another clip.
+
+### Longer Color handoff test
+
+A bounded seven-clip run on Resolve Studio 21.2.1.7 exercised consecutive V4 clips with no tracking records at baseline. A preceding clip with one record was excluded from the queue and still had one record afterward. Color stayed open between clips. When focus moved away, the app waited and resumed the same clip after Resolve was brought forward.
+
+Fresh DRX exports showed two fully tracked clips with 273 and 245 records, four clips still untracked after ambiguous face detections, and a partial clip with 127 of 383 records. The ambiguous clips were deferred manually within the bounded test. The final clip had a guard call return without a reply. The next run recognized the partial track and preserved it. An independent read-only pass successfully opened and exported the eight clips in order.
+
+The packaged fix keeps Color open across seeks, waits briefly for a missing project window to return, and retries a read-only guard that returns no reply. It stops on an explicit clip or timecode mismatch. Regression tests cover both the missing-reply retry and explicit errors reported by the Color worklist.

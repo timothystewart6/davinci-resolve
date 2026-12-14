@@ -53,9 +53,14 @@ local timeline = {
     GetCurrentTimecode = function() return lastTimecode end,
     GetCurrentVideoItem = function() return active end
 }
+local currentPage, pageSwitches = 'edit', 0
 local app = {
-    OpenPage = function(_, page) return page == 'color' end,
-    GetCurrentPage = function() return 'color' end
+    OpenPage = function(_, page)
+        assert(page == 'color')
+        currentPage, pageSwitches = page, pageSwitches + 1
+        return true
+    end,
+    GetCurrentPage = function() return currentPage end
 }
 local rows = worklist.inventory(timeline, 2, 1)
 assert(#rows == 6)
@@ -72,9 +77,11 @@ assert(report:find('Color layer 1, node 02 (Skin Pass)', 1, true))
 labels[2] = 'Beauty'
 local timecode, node = worklist.openClip(app, timeline, 2, 1, rows[2])
 assert(timecode == '01:00:01:05' and node.index == 2 and node.label == 'Beauty')
+assert(pageSwitches == 1 and currentPage == 'color')
 
 overlapping = {item('g', 'Above', 26, 40, {}, {}, 3)}
 assert(worklist.openClip(app, timeline, 2, 1, rows[2]) == '01:00:01:01')
+assert(pageSwitches == 1)
 overlapping = {item('h', 'Above', 25, 28, {}, {}, 3), item('i', 'Above', 27.5, 33.2, {}, {}, 3)}
 local ok, reason = pcall(worklist.openClip, app, timeline, 2, 1, rows[2])
 assert(not ok and reason:find('cover the entire clip', 1, true))

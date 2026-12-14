@@ -143,7 +143,9 @@ function worklist.openClip(resolveApp, timeline, track, layers, row)
         and nodes[1].index == row.node.index, 'Face Refinement node changed')
     local reference = worklist.referenceFrame(timeline, track, row.first, row.last)
     local timecode = worklist.timecode(timeline, reference)
-    assert(resolveApp:OpenPage('color') and resolveApp:GetCurrentPage() == 'color', 'Cannot open Color')
+    if resolveApp:GetCurrentPage() ~= 'color' then
+        assert(resolveApp:OpenPage('color') and resolveApp:GetCurrentPage() == 'color', 'Cannot open Color')
+    end
     assert(timeline:SetCurrentTimecode(timecode) and timeline:GetCurrentTimecode() == timecode,
         'Cannot verify the reference timecode')
     local active = timeline:GetCurrentVideoItem()
