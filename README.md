@@ -18,4 +18,4 @@ Test with a disposable project or duplicate timeline. Include the exact Resolve 
 
 ## License
 
-A repository-wide license is pending. [Track the license decision](https://github.com/timothystewart6/davinci-resolve/issues/2).
+This repository is licensed under the [MIT License](LICENSE).
