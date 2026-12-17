@@ -123,12 +123,8 @@ private func verifyResolveWindow(root: AXUIElement, project: String) throws {
 }
 
 @MainActor
-func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint: (Bool) async -> Bool,
-              show: (String) -> Void, update: (String, ClipState, String, [FrameGap]?) -> Void) async throws {
-    guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else {
-        throw LabError(permissionSummary())
-    }
-    let root = try engineRoot()
+@discardableResult
+func bringResolveForward() async throws -> NSRunningApplication {
     guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: resolveID).first else {
         throw LabError("Open the timeline you scanned in Resolve")
     }
@@ -148,6 +144,19 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
             try await Task.sleep(for: .milliseconds(50))
         }
     }
+    return app
+}
+
+let resolveForegroundPause = "Paused · Bring Resolve to the foreground to continue"
+
+@MainActor
+func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint: (Bool) async -> Bool,
+              show: (String) -> Void, update: (String, ClipState, String, [FrameGap]?) -> Void) async throws {
+    guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else {
+        throw LabError(permissionSummary())
+    }
+    let root = try engineRoot()
+    let app = try await bringResolveForward()
     let scratch = FileManager.default.temporaryDirectory
         .appendingPathComponent("face-refinement-batch-" + UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false,
@@ -228,14 +237,15 @@ func runBatch(snapshot: BatchSnapshot, backtrackGap: FrameGap? = nil, checkpoint
                     } else {
                         deadline = ContinuousClock.now + .seconds(10)
                         if !waitingForForeground {
-                            show("Paused · Bring Resolve to the foreground to continue")
+                            show(resolveForegroundPause)
                             waitingForForeground = true
                         }
                     }
                     try await Task.sleep(for: .milliseconds(250))
                 }
             } else {
-                let preparingInput = backtrackGap == nil && (operation == "capture" || operation == "click")
+                let preparingInput = backtrackGap == nil
+                    && (operation == "capture" || operation == "verify-face-box" || operation == "click")
                 if preparingInput, !resolveIsFrontmost() {
                     throw ResolveFocusLost()
                 }

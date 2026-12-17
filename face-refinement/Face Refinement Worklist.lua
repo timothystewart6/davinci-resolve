@@ -101,8 +101,8 @@ function worklist.timecode(timeline, frame)
         math.floor(seconds / 3600), math.floor(seconds / 60) % 60, seconds % 60, separator, count % fps)
 end
 
-function worklist.referenceFrame(timeline, track, first, last)
-    local midpoint = first + math.floor((last - first - 1) / 2)
+function worklist.referenceFrame(timeline, track, first, last, preferred)
+    preferred = preferred or first + math.floor((last - first - 1) / 2)
     local covered = {}
     for higher = track + 1, timeline:GetTrackCount('video') do
         if timeline:GetIsTrackEnabled('video', higher) then
@@ -110,7 +110,9 @@ function worklist.referenceFrame(timeline, track, first, last)
             for _, other in ipairs(items) do
                 local start = math.max(first, math.floor(other:GetStart(true)))
                 local finish = math.min(last, math.ceil(other:GetEnd(true)))
-                if start < finish then covered[#covered + 1] = {start, finish} end
+                if start < finish and other:GetClipEnabled() ~= false then
+                    covered[#covered + 1] = {start, finish}
+                end
             end
         end
     end
@@ -118,8 +120,8 @@ function worklist.referenceFrame(timeline, track, first, last)
     local cursor, best = first, nil
     local function consider(limit)
         if cursor >= limit then return end
-        local candidate = math.max(cursor, math.min(midpoint, limit - 1))
-        if not best or math.abs(candidate - midpoint) < math.abs(best - midpoint) then
+        local candidate = math.max(cursor, math.min(preferred, limit - 1))
+        if not best or math.abs(candidate - preferred) < math.abs(best - preferred) then
             best = candidate
         end
     end
@@ -128,7 +130,26 @@ function worklist.referenceFrame(timeline, track, first, last)
         cursor = math.max(cursor, range[2])
     end
     consider(last)
-    return assert(best, 'Higher video tracks cover the entire clip. Open the intended clip manually.')
+    return best
+end
+
+function worklist.seekClipFrame(resolveApp, timeline, id, timecode)
+    assert(timeline:SetCurrentTimecode(timecode), 'Resolve rejected the requested playhead timecode')
+    local actual, active
+    for attempt = 1, 11 do
+        assert(resolveApp:GetCurrentPage() == 'color', 'Resolve left Color')
+        actual = timeline:GetCurrentTimecode()
+        if actual == timecode then
+            active = timeline:GetCurrentVideoItem()
+            if active and active:GetUniqueId() == id then return end
+        end
+        if attempt == 11 or not (bmd and bmd.wait) then break end
+        -- Color can report the previous playhead or clip while the seek settles.
+        bmd.wait(0.1)
+    end
+    assert(actual == timecode,
+        ('Cannot verify the playhead timecode (expected %s, got %s)'):format(timecode, tostring(actual)))
+    error('Resolve activated a different clip or no clip at this frame. Check clip selection or transitions.')
 end
 
 function worklist.openClip(resolveApp, timeline, track, layers, row)
@@ -141,16 +162,13 @@ function worklist.openClip(resolveApp, timeline, track, layers, row)
     local nodes = worklist.findNodes(item, layers)
     assert(#nodes == 1 and nodes[1].enabled and nodes[1].layer == row.node.layer
         and nodes[1].index == row.node.index, 'Face Refinement node changed')
-    local reference = worklist.referenceFrame(timeline, track, row.first, row.last)
+    local reference = assert(worklist.referenceFrame(timeline, track, row.first, row.last),
+        'Higher video tracks cover the entire clip. Open the intended clip manually.')
     local timecode = worklist.timecode(timeline, reference)
     if resolveApp:GetCurrentPage() ~= 'color' then
         assert(resolveApp:OpenPage('color') and resolveApp:GetCurrentPage() == 'color', 'Cannot open Color')
     end
-    assert(timeline:SetCurrentTimecode(timecode) and timeline:GetCurrentTimecode() == timecode,
-        'Cannot verify the reference timecode')
-    local active = timeline:GetCurrentVideoItem()
-    assert(active and active:GetUniqueId() == row.id,
-        'Resolve activated a different clip at the reference frame. Check clip selection or transitions.')
+    worklist.seekClipFrame(resolveApp, timeline, row.id, timecode)
     return timecode, nodes[1], reference
 end
 

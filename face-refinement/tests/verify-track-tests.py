@@ -26,8 +26,8 @@ def field(tag, value):
     return varint(tag * 8 + 2) + varint(len(value)) + value
 
 
-def plugin_node(plugin, index, frames, reference=None):
-    properties = field(2, plugin) + field(5, field(1, b"resolvefxVersion") + field(2, field(5, b"3.0")))
+def plugin_node(plugin, index, frames, reference=None, version=b"3.0"):
+    properties = field(2, plugin) + field(5, field(1, b"resolvefxVersion") + field(2, field(5, version)))
     if frames or reference is not None:
         param = field(1, b"detectionsSerialized")
         if reference is not None:
@@ -43,9 +43,9 @@ def plugin_node(plugin, index, frames, reference=None):
 
 
 class TrackTests(unittest.TestCase):
-    def inspect(self, frames, *, reference=None, build=verify_track.BUILD, node=1, extra_target=False):
+    def inspect(self, frames, *, reference=None, build="21.2.1.0007", node=1, extra_target=False, version=b"3.0"):
         gaussian = plugin_node(b"com.blackmagicdesign.resolvefx.gaussianblur", 2, [])
-        target = plugin_node(verify_track.PLUGIN, 1, frames, reference)
+        target = plugin_node(verify_track.PLUGIN, 1, frames, reference, version)
         if extra_target:
             target += plugin_node(verify_track.PLUGIN, 3, [])
         content = b"\x81" + zstd.compress(field(1, target + gaussian))
@@ -65,9 +65,15 @@ class TrackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unexpected landmark record"):
             self.inspect([], reference=b"unknown payload")
 
+    def test_resolve_updates_can_keep_the_same_grade_format(self):
+        self.assertEqual(self.inspect([0, 1], build="21.2.2.0009"), [0, 1])
+        self.assertEqual(self.inspect([], build="22.0.0.0012"), [])
+
     def test_unknown_layouts_fail_closed(self):
-        with self.assertRaisesRegex(ValueError, "Unsupported DRX build"):
-            self.inspect([0], build="21.2.2.0000")
+        with self.assertRaisesRegex(ValueError, "invalid DRX application version"):
+            self.inspect([0], build="unknown")
+        with self.assertRaisesRegex(ValueError, "Unsupported Face Refinement serialization version"):
+            self.inspect([0], version=b"4.0")
         with self.assertRaisesRegex(ValueError, "specified node"):
             self.inspect([0], node=2)
         with self.assertRaisesRegex(ValueError, "specified node"):

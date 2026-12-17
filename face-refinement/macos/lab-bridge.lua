@@ -2,7 +2,6 @@
 local root = assert(os.getenv('FACE_REFINEMENT_ROOT'))
 local worklist = assert(loadfile(root .. '/Face Refinement Worklist.lua'))('worklist-test')
 local r = assert(bmd.scriptapp('Resolve'))
-assert(r:GetVersionString() == '21.2.1.7', 'Unqualified Resolve build')
 local pm = r:GetProjectManager()
 local action = assert(os.getenv('FACE_REFINEMENT_ACTION'))
 local function disposable(name)
