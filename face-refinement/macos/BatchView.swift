@@ -85,10 +85,11 @@ private struct RepairResult: Decodable, Sendable {
 }
 
 enum RepairAction {
-    case seek(Int), step(Int), verify, accept(FrameGap)
+    case open, seek(Int), step(Int), verify, accept(FrameGap)
 
     var arguments: [String] {
         switch self {
+        case .open: ["open"]
         case .seek(let source): ["seek", String(source)]
         case .step(let offset): ["step", String(offset)]
         case .verify: ["verify"]
@@ -370,6 +371,7 @@ struct BatchView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             HStack {
+                Button("Open Clip") { repair(.open, clip: clip) }
                 Button("Step Back") { repair(.step(-1), clip: clip) }
                 Button("Step Forward") { repair(.step(1), clip: clip) }
                 Spacer()
@@ -472,6 +474,15 @@ struct BatchView: View {
             Button("Rescan") { Task { await loadTracks() } }
                 .disabled(running || scanning || repairing)
             if running {
+                if message == resolveForegroundPause {
+                    Button("Continue in Resolve") {
+                        Task {
+                            do { try await bringResolveForward() }
+                            catch { append(error.localizedDescription) }
+                        }
+                    }
+                    .disabled(stopRequested)
+                }
                 Button(paused ? "Resume" : "Pause After Clip") {
                     paused.toggle()
                     message = paused ? "Pausing at the next safe point…" : "Resuming batch…"

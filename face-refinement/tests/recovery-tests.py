@@ -1,7 +1,7 @@
 from contextlib import nullcontext
 from pathlib import Path
 import runpy
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, SubprocessError, TimeoutExpired
 import unittest
 from unittest.mock import Mock, patch
 
@@ -103,6 +103,38 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(review.args[4], missing)
         self.assertEqual(report.call_args.args[2], "previouslyTracked")
 
+    def test_only_a_busy_resolve_window_extends_the_observation_deadline(self):
+        until = batch["until"]
+        busy = RuntimeError("Resolve has no focused project window")
+        check = Mock(return_value="grade")
+        ask = Mock(side_effect=[busy, busy, {}])
+        with patch.dict(until.__globals__, {"ask": ask}), \
+                patch.object(batch["time"], "monotonic", side_effect=[0, 2, 3]), \
+                patch.object(batch["time"], "sleep"):
+            self.assertEqual(until(1, check, allow_busy_resolve=True, busy_deadline=4), "grade")
+        check.assert_called_once_with()
+        check = Mock(side_effect=RuntimeError("Waiting for frame records"))
+        with patch.dict(until.__globals__, {"ask": Mock(return_value={})}), \
+                patch.object(batch["time"], "monotonic", side_effect=[0, 2]), \
+                patch.object(batch["time"], "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "Waiting for frame records"):
+                until(1, check, allow_busy_resolve=True, busy_deadline=4)
+        check.assert_called_once_with()
+
+    def test_busy_after_tracking_keeps_the_clip_queued(self):
+        clip = self.clip | {"state": "ready"}
+        following = clip | {"id": "following"}
+        report = Mock()
+        start_tracking = Mock(return_value=True)
+        with patch.dict(batch["main"].__globals__, {
+            "checkpoint": Mock(), "report": report, "start_clip_tracking": start_tracking,
+            "until": Mock(side_effect=RuntimeError("Resolve has no focused project window")),
+        }):
+            with self.assertRaisesRegex(batch["TrackPending"], "Resume when the Color window is ready"):
+                batch["main"](self.snapshot | {"clips": [clip, following]}, Path("."))
+        start_tracking.assert_called_once()
+        self.assertEqual(report.call_args.args[2], "ready")
+
     def test_unconfirmed_face_does_not_block_following_clip(self):
         current = self.clip | {"state": "ready"}
         following = current | {"id": "following"}
@@ -133,6 +165,21 @@ class RecoveryTests(unittest.TestCase):
                 batch["main"](self.snapshot | {"clips": clips}, Path("."))
         self.assertEqual([call.args[3]["id"] for call in bridge.call_args_list], ["covered", "changed"])
         self.assertEqual([call.args[2] for call in report.call_args_list], ["processing", "skipped", "processing", "failed"])
+
+    def test_disabled_clip_is_skipped_and_disabled_track_leaves_queue_ready(self):
+        clips = [self.clip | {"id": name, "state": "ready"} for name in ("clip-disabled", "track-disabled", "later")]
+        bridge = Mock(side_effect=[
+            RuntimeError("Selected video clip is disabled"),
+            RuntimeError("Selected video track is disabled"),
+        ])
+        report = Mock()
+        with patch.dict(batch["main"].__globals__, {
+            "bridge": bridge, "report": report, "checkpoint": Mock(), "ask": Mock(return_value={}),
+        }):
+            with self.assertRaisesRegex(batch["TrackDisabled"], "Enable it in Resolve"):
+                batch["main"](self.snapshot | {"clips": clips}, Path("."))
+        self.assertEqual([call.args[3]["id"] for call in bridge.call_args_list], ["clip-disabled", "track-disabled"])
+        self.assertEqual([call.args[2] for call in report.call_args_list], ["processing", "skipped", "processing", "ready"])
 
     def test_detect_retries_same_frame_before_seeking_an_alternate(self):
         clip = self.clip | {"label": "Face"}
@@ -167,10 +214,12 @@ class RecoveryTests(unittest.TestCase):
 
             ask.reset_mock()
             bridge.reset_mock()
+            seek.side_effect = [RuntimeError("An enabled higher video track covers the requested frame"),
+                                {"timecode": "01:00:02:00"}]
             observations = iter((absent, absent, absent, confirmed))
             self.assertEqual(find(self.snapshot, clip, Path("."), "01:00:01:00", 58),
                              ("01:00:02:00", "capture.jpg"))
-        seek.assert_called_once_with(self.snapshot, clip, Path("."), "seek", 68)
+        self.assertEqual([call.args[-1] for call in seek.call_args_list], [68, 78])
         self.assertEqual([call.kwargs["timecode"] for call in bridge.call_args_list],
                          ["01:00:01:00"] * 3 + ["01:00:02:00"])
         self.assertEqual([call.args[0] for call in ask.call_args_list], ["click", "log", "click", "log", "click", "log", "click"])
@@ -236,8 +285,15 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(find(self.snapshot, clip, Path("."), "01:00:01:00", 0),
                              ("01:00:01:00", "capture.jpg"))
             ask.return_value = {"verified": False}
-            with self.assertRaisesRegex(batch["FaceUnconfirmed"], "did not line up"):
-                find(self.snapshot, clip, Path("."), "01:00:01:00", 0)
+            ask.reset_mock()
+            ticks = iter(range(100))
+            with patch.dict(find.__globals__, {"until": batch["until"]}), \
+                    patch.dict(batch["until"].__globals__, {"ask": ask}), \
+                    patch.object(batch["time"], "monotonic", side_effect=lambda: next(ticks)), \
+                    patch.object(batch["time"], "sleep"):
+                with self.assertRaisesRegex(batch["FaceUnconfirmed"], "did not line up"):
+                    find(self.snapshot, clip, Path("."), "01:00:01:00", 0)
+            self.assertEqual([call.args[0] for call in ask.call_args_list].count("click"), 3)
         export.assert_not_called()
 
     def test_focus_loss_reopens_same_clip_and_refreshes_tracking_target(self):
@@ -265,7 +321,7 @@ class RecoveryTests(unittest.TestCase):
                 prepare(self.snapshot, self.clip, Path("."))
         bridge.assert_not_called()
 
-    def test_bridge_retries_only_a_guard_with_no_reply(self):
+    def test_bridge_retries_read_only_operations_when_resolve_does_not_reply(self):
         bridge = batch["bridge"]
         globals_ = bridge.__globals__
         empty = CompletedProcess([], 0, "", "")
@@ -275,12 +331,27 @@ class RecoveryTests(unittest.TestCase):
                 patch.object(globals_["time"], "sleep"):
             self.assertEqual(bridge("guard"), [("ok", [])])
             self.assertEqual(run.call_count, 2)
+        timeout = TimeoutExpired("fuscript", 20)
+        with patch.object(globals_["subprocess"], "run", side_effect=[timeout, success]) as run, \
+                patch.object(globals_["time"], "sleep"):
+            self.assertEqual(bridge("guard"), [("ok", [])])
+            self.assertEqual(run.call_count, 2)
+        partial_scan = CompletedProcess([], 0, "BATCH|context|61\n", "")
+        full_scan = CompletedProcess([], 0, "BATCH|context|61\nBATCH|ok|\n", "")
+        with patch.object(globals_["subprocess"], "run", side_effect=[partial_scan, full_scan]) as run, \
+                patch.object(globals_["time"], "sleep"):
+            self.assertEqual(bridge("scan")[0], ("context", ["a"]))
+            self.assertEqual(run.call_count, 2)
         with patch.object(globals_["subprocess"], "run", return_value=mismatch) as run:
             with self.assertRaisesRegex(RuntimeError, "left the reference frame"):
                 bridge("guard")
             run.assert_called_once()
         with patch.object(globals_["subprocess"], "run", return_value=empty) as run:
             with self.assertRaisesRegex(RuntimeError, "did not complete export"):
+                bridge("export")
+            run.assert_called_once()
+        with patch.object(globals_["subprocess"], "run", side_effect=timeout) as run:
+            with self.assertRaisesRegex(SubprocessError, "did not complete export within 20 seconds"):
                 bridge("export")
             run.assert_called_once()
         covered = CompletedProcess([], 0, "Face Refinement Worklist.lua:131: Higher video tracks cover the entire clip.", "")

@@ -2,7 +2,6 @@
 local root = assert(os.getenv('FACE_REFINEMENT_ROOT'))
 local worklist = assert(loadfile(root .. '/Face Refinement Worklist.lua'))('worklist-test')
 local r = assert(bmd.scriptapp('Resolve'), 'Open DaVinci Resolve Studio first')
-assert(r:GetVersionString() == '21.2.1.7', 'This build supports Resolve Studio 21.2.1.7')
 local project = assert(r:GetProjectManager():GetCurrentProject(), 'Open a project in Resolve')
 local timeline = assert(project:GetCurrentTimeline(), 'Open a timeline in Resolve')
 local action = assert(os.getenv('FACE_REFINEMENT_ACTION'))
@@ -25,7 +24,10 @@ if action == 'scan' then
     for index = 1, trackCount do
         emit('track', index, timeline:GetTrackName('video', index) or '')
     end
-    if not track then return end
+    if not track then
+        emit('ok')
+        return
+    end
 else
     assert(project:GetUniqueId() == os.getenv('FACE_REFINEMENT_PROJECT_ID'), 'Resolve switched projects')
     assert(timeline:GetUniqueId() == os.getenv('FACE_REFINEMENT_TIMELINE_ID'), 'Resolve switched timelines')
@@ -33,8 +35,7 @@ end
 assert(track and track % 1 == 0 and track >= 1 and track <= trackCount, 'Select an existing video track')
 local layers = assert(tonumber(project:GetSetting('nodeStackLayers')), 'Cannot read Color stack layers')
 local function eligibility(item, row)
-    if row.result then return row.result end
-    if not timeline:GetIsTrackEnabled('video', track) then return 'Skipped - video track disabled' end
+    if item:GetClipEnabled() == false then return 'Skipped - video clip disabled' end
     if row.node.layer ~= 1 or layers ~= 1 then return 'Skipped - multiple Color stack layers' end
     local speed = item:GetSpeed()
     if not speed or speed.Percentage ~= 100 then return 'Skipped - clip speed is not verified at 100%' end
@@ -58,6 +59,7 @@ end
 if action == 'scan' then
     for _, row in ipairs(worklist.inventory(timeline, track, layers)) do
         local status, first, last = row.result
+        if not timeline:GetIsTrackEnabled('video', track) then status = 'Skipped - video track disabled' end
         if not status then status, first, last = eligibility(find(row.id), row) end
         local tc = ''
         local ok, timecode = pcall(worklist.timecode, timeline, row.first)
@@ -65,11 +67,14 @@ if action == 'scan' then
         emit('clip', row.id, row.name, tc, status or '', row.first, row.last,
             row.node and row.node.index or '', row.node and row.node.label or '', first or '', last or '')
     end
+    emit('ok')
     return
 end
 
+assert(timeline:GetIsTrackEnabled('video', track), 'Selected video track is disabled')
 local id = assert(os.getenv('FACE_REFINEMENT_CLIP_ID'))
 local item = find(id)
+assert(item:GetClipEnabled() ~= false, 'Selected video clip is disabled')
 local row = {
     id = id, first = item:GetStart(true), last = item:GetEnd(true)
 }
@@ -98,7 +103,7 @@ if action == 'seek' or action == 'step' then
     if action == 'step' then
         assert(amount == -1 or amount == 1, 'Expected a one-frame step')
         local active = timeline:GetCurrentVideoItem()
-        assert(active and active:GetUniqueId() == id, 'Jump to the repair clip before stepping')
+        assert(active and active:GetUniqueId() == id, 'Use Open Clip or Go to Gap before stepping')
         local tc = timeline:GetCurrentTimecode()
         local left, right = row.first, row.last - 1
         local current
@@ -111,13 +116,17 @@ if action == 'seek' or action == 'step' then
         target = assert(current, 'Playhead is outside the repair clip') + amount
     end
     assert(target >= row.first and target < row.last, 'Frame is outside the repair clip')
-    -- Reject single frames obstructed by an enabled higher track.
-    worklist.referenceFrame(timeline, track, target, target + 1)
+    if action == 'step' then
+        local low, high = target, row.last
+        if amount == -1 then low, high = row.first, target + 1 end
+        target = assert(worklist.referenceFrame(timeline, track, low, high, target),
+            'No visible frame remains in this direction on the repair clip')
+    else
+        assert(worklist.referenceFrame(timeline, track, target, target + 1),
+            'An enabled higher video track covers the requested frame')
+    end
     local tc = worklist.timecode(timeline, target)
-    assert(timeline:SetCurrentTimecode(tc) and timeline:GetCurrentTimecode() == tc,
-        'Cannot verify the repair playhead timecode')
-    local active = timeline:GetCurrentVideoItem()
-    assert(active and active:GetUniqueId() == id, 'Resolve selected a different clip at this frame')
+    worklist.seekClipFrame(r, timeline, id, tc)
     emit(action, first + target - row.first, tc)
     return
 end
@@ -156,7 +165,9 @@ if action == 'accept-gap' or action == 'accepted-gaps' then
         end
     end
 elseif action == 'guard' then
-    assert(timeline:GetCurrentTimecode() == os.getenv('FACE_REFINEMENT_TIMECODE'), 'Resolve left the reference frame')
+    local expected, actual = os.getenv('FACE_REFINEMENT_TIMECODE'), timeline:GetCurrentTimecode()
+    assert(expected and actual == expected,
+        ('Resolve left the reference frame (expected %s, got %s)'):format(tostring(expected), tostring(actual)))
 elseif action == 'export' then
     local album = assert(project:GetGallery():GetCurrentStillAlbum(), 'Select a regular Gallery still album in Color')
     local still = assert(timeline:GrabStill(), 'Unable to grab a verification still')

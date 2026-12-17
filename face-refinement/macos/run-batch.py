@@ -15,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 shared = runpy.run_path(str(HERE / "run_lab.py"))
 FUSCRIPT, ask, locate, shot, until = (shared[name] for name in ("FUSCRIPT", "ask", "locate", "shot", "until"))
 ResolveFocusLost = shared["ResolveFocusLost"]
+BUSY_RESOLVE = shared["BUSY_RESOLVE"]
 read_track = runpy.run_path(str(HERE / "verify-track.py"))["read_track"]
 BRIDGE = HERE / "batch-bridge.lua"
 COUNTER = itertools.count(1)
@@ -31,21 +32,38 @@ def bridge(action, track=None, context=None, clip=None, **arguments):
         env.update(CLIP_ID=clip["id"], START=str(clip["start"]), END=str(clip["end"]),
                    NODE=str(clip["node"]), LABEL=clip["label"], SOURCE_FIRST=str(clip["sourceFirst"]),
                    SOURCE_LAST=str(clip["sourceLast"]))
-    # A missing reply can occur while Color is switching clips. Only retry
-    # the read-only guard, and only when Resolve returned no explicit error.
-    attempts = 3 if action == "guard" else 1
+    # Read-only calls can be repeated if Resolve is busy and sends no reply.
+    # A timed-out write may still be running in Resolve.
+    attempts = 3 if action in ("guard", "scan", "accepted-gaps") else 1
+    command = [FUSCRIPT, "-l", "lua", BRIDGE]
+    environment = os.environ | {f"FACE_REFINEMENT_{key}": value for key, value in env.items()}
     for attempt in range(attempts):
-        call = subprocess.run([FUSCRIPT, "-l", "lua", BRIDGE], capture_output=True, text=True, timeout=20,
-                              env=os.environ | {f"FACE_REFINEMENT_{key}": value for key, value in env.items()})
-        rows = [line.split("|") for line in call.stdout.splitlines() if line.startswith("BATCH|")]
-        if not call.returncode and rows:
-            return [(row[1], [bytes.fromhex(value).decode() for value in row[2:]]) for row in rows]
+        timed_out = False
+        try:
+            call = subprocess.run(command, capture_output=True, text=True, timeout=20, env=environment)
+            stdout, stderr = call.stdout, call.stderr
+        except subprocess.TimeoutExpired as error:
+            timed_out = True
+            stdout = (error.stdout or b"").decode(errors="replace")
+            stderr = (error.stderr or b"").decode(errors="replace")
         issue = next((line.partition(script)[2].partition(": ")[2]
-                      for line in (call.stderr + "\n" + call.stdout).splitlines()
+                      for line in (stderr + "\n" + stdout).splitlines()
                       for script in ("batch-bridge.lua:", "Face Refinement Worklist.lua:")
                       if script in line), "")
-        if issue or attempt + 1 == attempts or rows:
-            raise RuntimeError(issue or f"Resolve did not complete {action}")
+        if issue:
+            raise RuntimeError(issue)
+        rows = [line.split("|") for line in stdout.splitlines() if line.startswith("BATCH|")]
+        expects_ok = action in ("scan", "guard", "accepted-gaps", "accept-gap", "export")
+        complete = rows and (not expects_ok or rows[-1][1] == "ok")
+        if not timed_out and not call.returncode and complete:
+            return [(row[1], [bytes.fromhex(value).decode() for value in row[2:]]) for row in rows]
+        if attempt + 1 == attempts:
+            if timed_out:
+                message = f"Resolve did not complete {action} within 20 seconds"
+                if attempts == 1:
+                    raise subprocess.SubprocessError(message) from None
+                raise RuntimeError(message) from None
+            raise RuntimeError(f"Resolve did not complete {action}")
         time.sleep(0.25)
 
 
@@ -163,11 +181,12 @@ def accepted_detail(gaps):
 
 
 def recovery(snapshot, clip, scratch, action, amount=None, end=None):
-    if action in ("seek", "step"):
-        kind, values = bridge(action, snapshot["track"], snapshot, clip, amount=amount)[0]
+    if action in ("open", "seek", "step"):
+        arguments = {} if amount is None else {"amount": amount}
+        kind, values = bridge(action, snapshot["track"], snapshot, clip, **arguments)[0]
         if kind != action:
             raise RuntimeError("Resolve did not confirm the playhead position")
-        source_frame, timecode = values
+        timecode, source_frame = values if action == "open" else reversed(values)
         return {"sourceFrame": int(source_frame), "timecode": timecode}
     state, gaps = export_coverage(scratch, snapshot, clip)
     selected = {"first": amount, "last": end} if action == "accept" else None
@@ -181,6 +200,14 @@ def checkpoint(*, between_clips=False):
 
 
 class Stopped(Exception):
+    pass
+
+
+class TrackDisabled(RuntimeError):
+    pass
+
+
+class TrackPending(RuntimeError):
     pass
 
 
@@ -339,16 +366,16 @@ def find_reference_face(snapshot, clip, scratch, timecode, anchor):
         "Resolve image state unverified. Red detection edges appeared.",
     )
 
-    for source_frame in candidates:
+    for index, source_frame in enumerate(candidates, 1):
         checkpoint()
         if source_frame is not None:
             try:
                 timecode = recovery(snapshot, clip, scratch, "seek", source_frame)["timecode"]
             except RuntimeError as error:
-                if not str(error).startswith("Higher video tracks cover the entire clip."):
+                if str(error) != "An enabled higher video track covers the requested frame":
                     raise
                 continue
-            ask("log", message=f"Checking an alternate reference at source frame {source_frame}")
+            ask("log", message=f"Checking reference {index}/{len(candidates)} · source frame {source_frame}")
 
         try:
             before, mode, detect = reference_controls(snapshot, clip, timecode)
@@ -413,7 +440,13 @@ def start_clip_tracking(snapshot, clip, scratch):
             try:
                 tc, anchor = bridge("open", track, snapshot, clip)[0][1]
             except RuntimeError as error:
-                if not str(error).startswith("Higher video tracks cover the entire clip."):
+                reason = str(error)
+                if reason == "Selected video track is disabled":
+                    raise TrackDisabled(f"Video track V{track} is disabled. Enable it in Resolve, then resume the batch") from error
+                if reason == "Selected video clip is disabled":
+                    report(scratch, clip, "skipped", reason)
+                    return False
+                if not reason.startswith("Higher video tracks cover the entire clip."):
                     raise
                 report(scratch, clip, "skipped", "Higher video tracks cover the entire clip")
                 return False
@@ -421,8 +454,6 @@ def start_clip_tracking(snapshot, clip, scratch):
                 state, gaps = until(time.monotonic() + 12, lambda: export_coverage(scratch, snapshot, clip),
                                     allow_busy_resolve=True)
             except UnverifiedGrade as error:
-                if str(error) == "Unsupported DRX build":
-                    raise
                 report(scratch, clip, "failed", f"Could not verify this clip's existing grade. {error}")
                 return False
             if state == "verified":
@@ -464,15 +495,24 @@ def main(snapshot, scratch):
             if not start_clip_tracking(snapshot, clip, scratch):
                 continue
             report(scratch, clip, "processing", "Tracking · waiting for full frame coverage")
+            visible_frames = clip["sourceLast"] - clip["sourceFirst"] + 1
+            last_count = None
 
             def observed():
+                nonlocal last_count
                 observation = export_coverage(scratch, snapshot, clip)
                 if observation[0] == "verified":
                     return observation
+                count = visible_frames - sum(gap["last"] - gap["first"] + 1 for gap in observation[1])
+                if count != last_count:
+                    ask("log", message=f"Resolve is tracking · {count}/{visible_frames} source frames saved")
+                    last_count = count
                 raise RuntimeError("Tracking has not covered every visible source frame")
 
+            started = time.monotonic()
             try:
-                state, gaps = until(time.monotonic() + 180, observed, allow_busy_resolve=True)
+                state, gaps = until(started + 180, observed, allow_busy_resolve=True,
+                                    busy_deadline=started + max(180, 30 + 0.6 * visible_frames))
             except RuntimeError:
                 # Move on only after the project window is available and two
                 # fresh stills agree. A busy tracker or unknown grade stops us.
@@ -480,9 +520,14 @@ def main(snapshot, scratch):
                     ask("check")
                     return export_coverage(scratch, snapshot, clip)
 
-                previous = until(time.monotonic() + 8, settled_coverage, allow_busy_resolve=True)
-                time.sleep(0.8)
-                current = until(time.monotonic() + 8, settled_coverage, allow_busy_resolve=True)
+                try:
+                    previous = until(time.monotonic() + 8, settled_coverage, allow_busy_resolve=True)
+                    time.sleep(0.8)
+                    current = until(time.monotonic() + 8, settled_coverage, allow_busy_resolve=True)
+                except RuntimeError as error:
+                    if str(error) in BUSY_RESOLVE:
+                        raise TrackPending("Resolve is still busy with this clip. Resume when the Color window is ready") from error
+                    raise
                 if current != previous:
                     raise RuntimeError("Tracking coverage is still changing. Check the active clip in Resolve")
                 state, gaps = current
@@ -495,6 +540,9 @@ def main(snapshot, scratch):
             report(scratch, clip, "tracked", "Verified track on every visible source frame")
         except Stopped:
             report(scratch, clip, "ready", "Stopped before starting tracking on this clip")
+            raise
+        except (TrackDisabled, TrackPending) as error:
+            report(scratch, clip, "ready", str(error))
             raise
         except (RuntimeError, ValueError, OSError, TypeError, zstd.ZstdError, subprocess.SubprocessError) as error:
             report(scratch, clip, "failed", str(error))

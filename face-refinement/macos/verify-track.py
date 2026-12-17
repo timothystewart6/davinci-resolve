@@ -1,4 +1,4 @@
-"""Read-only verifier for disposable Resolve 21.2.1.7 still exports."""
+"""Read-only verifier for Face Refinement coverage in Resolve still exports."""
 import argparse
 from collections import defaultdict
 from compression import zstd
@@ -6,7 +6,6 @@ from io import BytesIO
 from pathlib import Path
 import re
 
-BUILD = "21.2.1.0007"
 PLUGIN = b"com.blackmagicdesign.resolvefx.facerefinement2"
 LIMIT = 32 * 1024 * 1024
 
@@ -70,7 +69,9 @@ def read_track(path, node_index):
     with path.open("rb") as handle:
         xml = handle.read(LIMIT + 1)
     require(len(xml) <= LIMIT, "Still export exceeds verifier limit")
-    require(re.findall(rb'DbAppVer="([^"]+)"', xml) == [BUILD.encode()], "Unsupported DRX build")
+    builds = re.findall(rb'DbAppVer="([^"]+)"', xml)
+    require(len(builds) == 1 and re.fullmatch(rb"[0-9]+(?:\.[0-9]+)+", builds[0]),
+            "Missing or invalid DRX application version")
     sections = re.findall(rb"<pClipFullVer>(.*?)</pClipFullVer>", xml, re.S)
     require(len(sections) == 1, "Expected exactly one clip grade")
     bodies = re.findall(rb"<Body>([0-9a-fA-F]+)</Body>", sections[0])

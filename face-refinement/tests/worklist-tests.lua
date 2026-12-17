@@ -15,6 +15,7 @@ local function item(id, name, first, last, tools, enabled, track, labels)
     return {
         GetUniqueId = function() return id end,
         GetName = function() return name end,
+        GetClipEnabled = function() return true end,
         GetStart = function(_, subframe) assert(subframe); return first end,
         GetEnd = function(_, subframe) assert(subframe); return last end,
         GetNodeGraph = function(_, layer) assert(layer == 1); return graph end,
@@ -87,7 +88,28 @@ local ok, reason = pcall(worklist.openClip, app, timeline, 2, 1, rows[2])
 assert(not ok and reason:find('cover the entire clip', 1, true))
 overlapping = {item('j', 'Above', 28, 31, {}, {}, 3)}
 assert(worklist.openClip(app, timeline, 2, 1, rows[2]) == '01:00:01:03')
+assert(worklist.referenceFrame(timeline, 2, 28, 34, 28) == 31)
+assert(worklist.referenceFrame(timeline, 2, 25, 31, 30) == 27)
+assert(worklist.referenceFrame(timeline, 2, 28, 31, 29) == nil)
+overlapping[1].GetClipEnabled = function() return false end
+assert(worklist.openClip(app, timeline, 2, 1, rows[2]) == '01:00:01:05')
 overlapping = {}
+local seeks, waits, pending = 0, 0, nil
+local setTimecode = timeline.SetCurrentTimecode
+timeline.SetCurrentTimecode = function(_, tc)
+    seeks, pending = seeks + 1, tc
+    return true
+end
+active = nil
+bmd = {wait = function()
+    waits = waits + 1
+    if waits == 1 then lastTimecode = pending end
+    if waits == 2 then active = one end
+end}
+worklist.seekClipFrame(app, timeline, 'a', '01:00:01:06')
+assert(seeks == 1 and waits == 2)
+bmd = nil
+timeline.SetCurrentTimecode = setTimecode
 active = noEffect
 ok, reason = pcall(worklist.openClip, app, timeline, 2, 1, rows[2])
 assert(not ok and reason:find('different clip', 1, true))
