@@ -28,7 +28,7 @@ python3 macos/verify-track.py after.drx --node 1 --source-range 3 43
 python3 macos/verify-track.py reopened.drx --node 1 --source-range 3 43
 ```
 
-The verifier reads the file without changing the project. The gallery exports used to obtain the files were made only in the disposable project. Unknown Resolve builds and unknown serialized formats fail closed.
+The verifier reads the file without changing the project. The gallery exports used to obtain the files were made only in the disposable project. The verifier checks the grade structure and Face Refinement serialization version independently of the Resolve build number. An unsupported format fails verification.
 
 ### macOS permissions and signing
 
@@ -181,3 +181,27 @@ An eight-clip V4 run used the signed build 27 executable and engine on a duplica
 Build 27 also advanced past three earlier green-only frames on that clip. At each seek, the pre-Detect capture still showed the previous frame. Comparing two different frames yielded red pixel changes and bypassed the green-box fallback. Build 28 uses the current capture for that case and requires both the green box and the overlapping face, with no visible red box. Replaying the three actual capture pairs accepted all three and continued to reject the capture with a visible red box. The replay called the batch worker and local Vision with native input disabled.
 
 In a separate single-clip live run on a fresh duplicate, build 28 sent Track at the first of those green-only frames, after two alternate samples. Build 27 had sent Track after five alternate samples. A fresh DRX export for build 28 showed 141 of 436 frames, and the app marked the clip **Needs repair**. The different reference frame changed the native tracking outcome. Starting Track successfully and verifying complete saved coverage remain separate checks.
+
+### Resolve Studio 21.2.2.9 update
+
+Build 28 rejected the updated Resolve build before listing video tracks. Build 29 discovered all five video tracks and listed 149 clips on V4 through the bundled worker. It accepted new DRX exports marked `DbAppVer="21.2.2.0009"` using the existing Face Refinement 3.0 format checks.
+
+On a duplicate timeline, the batch worker inspected nine consecutive V4 clips with screen capture and input disabled. Fresh exports verified seven complete tracks with 41, 455, 61, 206, 436, 257, and 374 records. The other two clips retained partial coverage of 13 of 327 and 127 of 383 frames. The queue reached **Batch complete**. An additional clip failed the reference-frame guard once in a separate export pass. Three later seeks to that clip held the expected timecode through all checks. The original timeline, page, and playhead were restored.
+
+Regression tests exercise a read-only guard timeout followed by a valid response, an incomplete scan followed by a complete scan, and immediate failure on a reported mismatch or timed-out Gallery export. This update test did not start new tracking or reopen Resolve to check saved results.
+
+### Repair navigation and disabled video tracks
+
+On Resolve Studio 21.2.2.9, the bridge intermittently read the previous playhead immediately after a seek into a missing source range. Build 30 waits up to one second for both the requested timecode and the intended clip after a single seek. A mismatched clip or timecode still blocks further input.
+
+On a duplicate timeline, the signed build's worker stepped forward six frames from tracked coverage into a missing range, then back one frame. With the playhead in a V4 timeline gap, Step Forward left the playhead in place and Open Clip returned to the repair clip. Scanning disabled V4 marked its clips skipped. Disabling V4 after scanning paused the batch and kept the queued clip ready. After re-enabling V4, a fresh DRX export confirmed that coverage was unchanged. The original timeline and playhead were restored. The test sent no tracking input.
+
+### Full V4 run on Resolve Studio 21.2.2.9
+
+The duplicate timeline had 154 V4 items, including 131 eligible clips. Build 30 stopped during reference search on eligible clip 70. Resolve showed a green and a red rectangle in the picture-in-picture viewer. When independent face confirmation timed out, the observation loop converted the clip-level failure into a batch-wide error.
+
+Build 31 preserved the clip-level failure, tried later references on the same clip, and started native tracking on its 838-frame range. The app reached its three-minute observation limit while Resolve still had no accessible focused project window. Once Resolve responded again, a fresh export verified all 838 records.
+
+Build 32 extends observation for longer clips while Resolve's project window remains busy. If the window still can't be verified at the end, the batch keeps the clip ready to resume and sends no further input. Regression tests cover the face-confirmation timeout, the longer busy window, and retention of the queued clip. The shared visibility check also lets the repair controls step across a span covered by a higher track in either direction. It still confirms the destination clip before reporting success.
+
+Build 32 verified the 838-frame track and advanced through clip 71. The operator requested a stop during clip 72. The worker exited with a broken pipe, and a fresh export from the duplicate confirmed partial coverage of 82 of 162 frames on that clip. The rest of the queue remains unverified.

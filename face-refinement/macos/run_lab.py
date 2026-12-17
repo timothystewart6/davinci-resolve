@@ -95,23 +95,28 @@ def shot():
     return ask("capture")["path"]
 
 
-def until(deadline, check, *, allow_busy_resolve=False):
+def until(deadline, check, *, allow_busy_resolve=False, busy_deadline=None):
     last_failure = None
-    while time.monotonic() < deadline:
+    waiting_for_resolve = False
+    while time.monotonic() < (busy_deadline if waiting_for_resolve and busy_deadline is not None else deadline):
         try:
             ask("check")
         except RuntimeError as error:
             if not allow_busy_resolve or str(error) not in BUSY_RESOLVE:
                 raise
             last_failure = error
+            waiting_for_resolve = True
             time.sleep(0.35)
             continue
+        waiting_for_resolve = False
         try:
             return check()
         except RuntimeError as error:
             last_failure = error
         time.sleep(0.35)
-    raise RuntimeError(str(last_failure) if last_failure else "Observation timed out")
+    if last_failure is not None:
+        raise last_failure
+    raise RuntimeError("Observation timed out")
 
 
 def main(scratch):
