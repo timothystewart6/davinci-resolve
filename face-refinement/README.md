@@ -52,7 +52,7 @@ To uninstall, quit the app and move its bundle to the Trash. Remove the manual w
 
 ## Batch tracking
 
-![Batch Face Refinement after completing all four clips on the demo timeline](docs/batch.jpg)
+![Batch Face Refinement after verifying four existing tracks on the demo timeline](docs/batch.jpg)
 
 ![DaVinci Resolve's facial landmark overlay on the demo clip with Gaussian Blur enabled](docs/face-tracking.jpg)
 
@@ -61,6 +61,8 @@ The native app scans the selected track automatically. Choose a track, review th
 If the first reference frame doesn't show one clear face, the app retries Detect and samples later frames on the same clip, then checks earlier frames. It uses a limited number of samples so one difficult clip can't hold the whole track indefinitely. A clip with no confirmed face or unverifiable controls goes in the end-of-batch **Report** with its timecode and the reason it was left for review.
 
 When the app confirms one face in Resolve's Color viewer and starts the tracking pass, the status changes from **Looking for one clear face** to **Tracking**. **Tracked** means the app has also verified that Resolve stored the track.
+
+Resolve detects and tracks the face. The batch app uses Apple Vision on your Mac to confirm a face in the Color viewer when needed and compare face samples during gap repair. Those images are processed locally.
 
 - **Pause After Clip** pauses at a clip boundary. **Stop After Clip** prevents further tracking and lets an active track finish verification. Start again to run the remaining ready clips.
 - **Retry Failed** checks eligible failures again. Start with the affected clip's Color settings if the report says it couldn't identify the node or controls.
