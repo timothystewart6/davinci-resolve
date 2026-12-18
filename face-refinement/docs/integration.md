@@ -1,6 +1,6 @@
 # Integration notes
 
-Tested locally on an Apple Silicon Mac with Resolve Studio **21.2.1.7**. The installed documentation is under `Developer/Scripting/README.md` and `DaVinciResolveScript.pyi` in Resolve's application support directory.
+Tested locally on Apple Silicon with Resolve Studio **21.2.1.7** and **21.2.2.9**. The installed scripting references are under `Developer/Scripting/README.md` and `DaVinciResolveScript.pyi` in Resolve's application support directory.
 
 - In a disposable 24 fps timeline, the two V1 clips occupied timeline frame ranges `[86400,86441)` and `[86441,86488)`. The Lua script skipped the first clip, which initially had no effect, and opened the second at `01:00:02:16`. `GetCurrentVideoItem():GetUniqueId()` matched the candidate. The live API returned a `__flags` key in list tables, so the script walks their numeric entries.
 - `TimelineItem:GetNodeGraph(layer)` and `Graph:GetToolsInNode(index)` exposed the applied effect as `OFX: Face Refinement`. The Color graph API inspected in this build exposes neither selection of the active node nor Face Refinement push buttons, face count, per-frame coverage, or completion. The Accessibility tree showed the Effects Settings tab but omitted the visible Detect and tracking controls. The Fusion tool registry also lacked Face Refinement.
@@ -205,3 +205,7 @@ Build 31 preserved the clip-level failure, tried later references on the same cl
 Build 32 extends observation for longer clips while Resolve's project window remains busy. If the window still can't be verified at the end, the batch keeps the clip ready to resume and sends no further input. Regression tests cover the face-confirmation timeout, the longer busy window, and retention of the queued clip. The shared visibility check also lets the repair controls step across a span covered by a higher track in either direction. It still confirms the destination clip before reporting success.
 
 Build 32 verified the 838-frame track and advanced through clip 71. The operator requested a stop during clip 72. The worker exited with a broken pipe, and a fresh export from the duplicate confirmed partial coverage of 82 of 162 frames on that clip. The rest of the queue remains unverified.
+
+### Documentation demo
+
+The app screenshot uses Resolve Studio 21.2.2.9 on Apple Silicon with macOS 27.3. Build 32 verified existing tracks on all four V1 clips on the disposable demo timeline and reported **Batch complete**.

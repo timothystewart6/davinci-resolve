@@ -4,13 +4,13 @@ Small utilities that reduce repetitive editing and grading work in DaVinci Resol
 
 | Utility | What it does |
 | --- | --- |
-| [Batch Face Refinement](face-refinement/README.md#get-the-source) | Batch track existing AI Face Refinement nodes, skip verified clips, and review or accept gaps when a face leaves the frame. Includes a manual Color worklist you can install from source without signing. |
+| [Batch Face Refinement](face-refinement/README.md) | Batch track existing AI Face Refinement nodes, skip verified tracks, and review gaps in saved coverage. Includes a manual Color worklist. |
 
-[Preview Batch Face Refinement](face-refinement/docs/batch.jpg)
+[Installation and updates](face-refinement/README.md#get-the-source) · [App and tracking screenshots](face-refinement/README.md#batch-tracking)
 
 ## Compatibility
 
-Batch Face Refinement and the manual worklist were tested with an English-language installation of Resolve Studio 21.2.1.7 on Apple Silicon macOS. Each utility lists its verified versions and requirements.
+Batch Face Refinement was tested with English-language DaVinci Resolve Studio 21.2.1.7 and 21.2.2.9 on Apple Silicon macOS. See the [utility requirements](face-refinement/README.md#requirements) for dependencies and permissions.
 
 ## Contributing
 
