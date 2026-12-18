@@ -54,6 +54,8 @@ To uninstall, quit the app and move its bundle to the Trash. Remove the manual w
 
 ![Batch Face Refinement after verifying four existing tracks on the demo timeline](docs/batch.jpg)
 
+![DaVinci Resolve's facial landmark overlay on the demo clip with Gaussian Blur enabled](docs/face-tracking.jpg)
+
 The native app scans the selected track automatically. Choose a track, review the clips, and click **Start Batch Tracking**. The batch checks the stored track on each clip before clicking Detect. Complete tracks show as **Previously tracked**. The app keeps partial tracks for review and continues to the next clip.
 
 If the first reference frame doesn't show one clear face, the app retries Detect and samples later frames on the same clip, then checks earlier frames. It uses a limited number of samples so one difficult clip can't hold the whole track indefinitely. A clip with no confirmed face or unverifiable controls goes in the end-of-batch **Report** with its timecode and the reason it was left for review.
