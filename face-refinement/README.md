@@ -31,8 +31,6 @@ To update, first run `bash face-refinement/install.sh uninstall` from the source
 
 If the installer reports a different copy, check `~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility/Face Refinement Worklist.lua`. Move the existing copy somewhere safe before installing the new one.
 
-![The manual Face Refinement Worklist after scanning four clips on V1](docs/worklist.jpg)
-
 ## Build the native macOS app locally
 
 Install the Xcode command-line tools with `xcode-select --install` if needed. On a standard Apple Silicon Homebrew installation, run `brew install tesseract ffmpeg`. The app looks for `tesseract`, `ffmpeg`, and `ffprobe` in `/opt/homebrew/bin`, `/usr/local/bin`, and `/usr/bin`.

@@ -208,4 +208,4 @@ Build 32 verified the 838-frame track and advanced through clip 71. The operator
 
 ### Documentation demo
 
-The screenshots use Resolve Studio 21.2.2.9 on Apple Silicon with macOS 27.3. Build 32 processed all four V1 clips on the disposable demo timeline and reported **Batch complete** with four **Tracked** results. The Color viewer screenshot shows the tracking overlay with the separate Gaussian Blur node enabled. The manual worklist screenshot shows the same four clips after a fresh scan.
+The screenshots use Resolve Studio 21.2.2.9 on Apple Silicon with macOS 27.3. Build 32 processed all four V1 clips on the disposable demo timeline and reported **Batch complete** with four **Tracked** results. The Color viewer screenshot shows the tracking overlay with the separate Gaussian Blur node enabled.
