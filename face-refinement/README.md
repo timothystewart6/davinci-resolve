@@ -4,7 +4,8 @@ Batch track clips that already use **AI Face Refinement** in Color. The macOS ap
 
 ## Requirements
 
-- **DaVinci Resolve Studio** in English, with AI Face Refinement already applied to the clips you want to track. Tested on Apple Silicon with Resolve Studio **21.2.1.7** and **21.2.2.9**. The latest screenshots use Resolve Studio 21.2.2.9 on macOS 27.3.
+- **DaVinci Resolve Studio** in English. Tested on Apple Silicon with Resolve Studio **21.2.1.7** and **21.2.2.9**. The latest screenshots use Resolve Studio 21.2.2.9 on macOS 27.3.
+- **Exactly one enabled Color node with AI Face Refinement per clip.** Apply the effect in the clip's Color graph before scanning. Other Color nodes and effects are fine. The scan skips clips that lack a matching node, have multiple matching nodes, or have a single matching node that's disabled.
 - **Manual worklist** uses Resolve's built-in scripting and UI Manager.
 - **Batch app** requires the Xcode command-line tools, a persistent Keychain code-signing identity, Tesseract, FFmpeg, and macOS Accessibility and Screen Recording permissions. It uses Resolve Studio's bundled Python.
 
